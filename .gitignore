@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Local runtime data, audit logs & secrets
+.env
+.env.*
+data/
+logs/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+
+# Temporary worktrees & caches
+.worktrees/
+.vite/
+.cache/
+coverage/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json

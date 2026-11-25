@@ -1,0 +1,27 @@
+{
+  "name": "local-agent-desk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "純本機桌機端多 AI 編碼代理人安全控制中樞（Codex / Antigravity / Gemini）",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "shared",
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "typecheck": "tsc -b shared && tsc --noEmit -p server/tsconfig.typecheck.json && tsc --noEmit -p web/tsconfig.json",
+    "build": "tsc -b shared server && npm run build --workspace=web",
+    "test": "npm run test --workspace=server",
+    "start:server": "tsx server/src/index.ts",
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['shared/dist','server/dist','web/dist','shared/tsconfig.tsbuildinfo','server/tsconfig.tsbuildinfo'])fs.rmSync(p,{recursive:true,force:true});\""
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3"
+  }
+}

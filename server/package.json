@@ -1,0 +1,20 @@
+{
+  "name": "@local-agent-desk/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -b tsconfig.json",
+    "test": "tsx --test \"src/**/*.test.ts\" \"test/**/*.test.ts\"",
+    "start": "tsx src/index.ts"
+  },
+  "dependencies": {
+    "@local-agent-desk/shared": "*",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.1"
+  }
+}
