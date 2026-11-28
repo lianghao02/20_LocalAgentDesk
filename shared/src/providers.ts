@@ -5,8 +5,64 @@ export const PROVIDER_IDS = ['codex', 'agy', 'gemini', 'mock'] as const;
 
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
+/** 可由本機 CLI 管理員進行掃描、安裝與 PATH 管理的真實引擎 */
+export const MANAGEABLE_PROVIDER_IDS = ['codex', 'agy', 'gemini'] as const;
+
+export type ManageableProviderId = (typeof MANAGEABLE_PROVIDER_IDS)[number];
+
 export function isProviderId(value: unknown): value is ProviderId {
   return typeof value === 'string' && (PROVIDER_IDS as readonly string[]).includes(value);
+}
+
+export function isManageableProviderId(value: unknown): value is ManageableProviderId {
+  return (
+    typeof value === 'string' && (MANAGEABLE_PROVIDER_IDS as readonly string[]).includes(value)
+  );
+}
+
+/** 掃描本機常見目錄所發現之 CLI 候選可執行檔 */
+export interface CliCandidateMatch {
+  executablePath: string;
+  directory: string;
+  source: string;
+}
+
+/** 由本工具安全加入 Windows 使用者級 PATH 的追蹤紀錄（僅允許移除此紀錄內之路徑） */
+export interface ManagedPathRecord {
+  provider: ManageableProviderId;
+  directory: string;
+  addedAt: string;
+}
+
+/** 單一真實 AI 助手之本機安裝、路徑綁定與使用者 PATH 狀態 */
+export interface ProviderCliSetupInfo {
+  provider: ManageableProviderId;
+  displayName: string;
+  /** 本工具內自訂綁定之執行檔路徑（存在本機 SQLite，不需改動系統即可生效） */
+  customExecutablePath: string | null;
+  /** 目前實際生效之執行檔完整路徑（自訂綁定優先，否則從 PATH 偵測） */
+  detectedExecutablePath: string | null;
+  /** 實際生效執行檔所在資料夾 */
+  executableDir: string | null;
+  /** 該資料夾目前是否已存在於使用者級 PATH */
+  inUserPath: boolean;
+  /** 是否為本工具自行加入使用者級 PATH（僅為 true 時開放一鍵從 PATH 移除） */
+  managedByAppInPath: boolean;
+  /** 本工具追蹤之已加入使用者級 PATH 目錄 */
+  managedPathDir: string | null;
+  /** 本機掃描到的候選執行檔清單 */
+  discoveredCandidates: CliCandidateMatch[];
+  /** 是否支援透過官方套件管理工具一鍵安裝 */
+  installSupported: boolean;
+  installMethod: 'npm' | 'winget' | 'manual';
+  /** 顯示給使用者確認的官方安裝指令文案（白名單固定指令） */
+  installCommandLabel: string;
+  /** 是否支援透過官方套件管理工具一鍵移除 */
+  uninstallSupported: boolean;
+  uninstallCommandLabel: string;
+  /** 安裝完成後官方終端登入指令提示（BYOS，本工具絕不代管憑證） */
+  loginCommand: string;
+  loginHint: string;
 }
 
 /** 底層通訊協定類型 */

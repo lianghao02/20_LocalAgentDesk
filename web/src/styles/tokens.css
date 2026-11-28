@@ -1,0 +1,177 @@
+/*
+ * LocalAgentDesk 第 3 輪設計系統 Tokens（通訊軟體對話風）
+ * 原則：系統字型優先、零外部資源、預設溫潤高對比淺色主題（支援深色切換）、柔和氣泡與克制語意色。
+ */
+
+:root,
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  /* 字型堆疊（純本機系統字型） */
+  --font-sans: 'Segoe UI', 'Microsoft JhengHei UI', 'Microsoft JhengHei', system-ui, -apple-system,
+    sans-serif;
+  --font-mono: 'Cascadia Code', 'Cascadia Mono', 'Consolas', 'Courier New', monospace;
+
+  /* 介面底色階層（柔和乾淨，類現代通訊軟體桌面版） */
+  --bg-canvas: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-sidebar: #f2f4f7;
+  --bg-elevated: #f8fafc;
+  --bg-hover: #eaedf2;
+  --bg-active: #e2ecff;
+  --bg-input: #ffffff;
+  --bg-code: #f4f6f9;
+
+  /* 邊框與分隔線 */
+  --border-subtle: #e5e9f0;
+  --border-default: #d2d9e4;
+  --border-strong: #b4c0d2;
+
+  /* 文字對比階層（對比度 >= 4.5:1） */
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+  --text-inverse: #ffffff;
+
+  /* 主互動色（溫潤清澈藍） */
+  --accent-primary: #2563eb;
+  --accent-primary-hover: #1d4ed8;
+  --accent-primary-soft: rgba(37, 99, 235, 0.1);
+  --accent-primary-border: rgba(37, 99, 235, 0.28);
+
+  /* 通訊軟體對話氣泡與內嵌卡片專用色 */
+  --bubble-user-bg: #2563eb;
+  --bubble-user-text: #ffffff;
+  --bubble-assistant-bg: #ffffff;
+  --bubble-assistant-border: #e5e9f0;
+  --avatar-user-bg: #dbeafe;
+  --avatar-user-text: #1d4ed8;
+  --avatar-assistant-bg: #e0f2fe;
+  --avatar-assistant-text: #0369a1;
+  --approval-card-bg: #fffbeb;
+  --approval-card-border: #f59e0b;
+  --shield-card-bg: #fef2f2;
+  --shield-card-border: #ef4444;
+  --backdrop-bg: rgba(15, 23, 42, 0.28);
+
+  /* 語意狀態色 */
+  --status-ok: #047857;
+  --status-ok-bg: #ecfdf5;
+  --status-ok-border: #a7f3d0;
+
+  --status-warn: #b45309;
+  --status-warn-bg: #fffbeb;
+  --status-warn-border: #fcd34d;
+
+  --status-danger: #b91c1c;
+  --status-danger-bg: #fef2f2;
+  --status-danger-border: #fca5a5;
+
+  --status-info: #1d4ed8;
+  --status-info-bg: #eff6ff;
+  --status-info-border: #bfdbfe;
+
+  /* Diff 專用色 */
+  --diff-add-bg: rgba(22, 163, 74, 0.12);
+  --diff-add-text: #166534;
+  --diff-del-bg: rgba(220, 38, 38, 0.12);
+  --diff-del-text: #991b1b;
+  --diff-hunk-bg: rgba(37, 99, 235, 0.08);
+
+  /* 尺寸、間距與層級 */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-bubble: 18px;
+  --topbar-height: 54px;
+  --sidebar-width: 276px;
+  --drawer-width: min(460px, 92vw);
+  --chat-max-width: 840px;
+  --control-height: 36px;
+  --touch-target-min: 44px;
+  --shadow-subtle: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-elevated: 0 12px 32px rgba(15, 23, 42, 0.14);
+  --focus-ring: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--accent-primary);
+  --transition-fast: 150ms ease;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-canvas: #11151b;
+  --bg-surface: #181d25;
+  --bg-sidebar: #141921;
+  --bg-elevated: #1f2631;
+  --bg-hover: #263040;
+  --bg-active: #253652;
+  --bg-input: #131820;
+  --bg-code: #0e1218;
+
+  --border-subtle: #252e3c;
+  --border-default: #323e50;
+  --border-strong: #495972;
+
+  --text-primary: #edf2f7;
+  --text-secondary: #b0bccd;
+  --text-muted: #8493a8;
+  --text-inverse: #ffffff;
+
+  --accent-primary: #3b82f6;
+  --accent-primary-hover: #60a5fa;
+  --accent-primary-soft: rgba(59, 130, 246, 0.18);
+  --accent-primary-border: rgba(96, 165, 250, 0.42);
+
+  --bubble-user-bg: #2563eb;
+  --bubble-user-text: #ffffff;
+  --bubble-assistant-bg: #1e2530;
+  --bubble-assistant-border: #2e394a;
+  --avatar-user-bg: rgba(59, 130, 246, 0.25);
+  --avatar-user-text: #93c5fd;
+  --avatar-assistant-bg: rgba(56, 189, 248, 0.18);
+  --avatar-assistant-text: #7dd3fc;
+  --approval-card-bg: rgba(245, 158, 11, 0.12);
+  --approval-card-border: rgba(251, 191, 36, 0.55);
+  --shield-card-bg: rgba(239, 68, 68, 0.14);
+  --shield-card-border: rgba(248, 113, 113, 0.55);
+  --backdrop-bg: rgba(2, 6, 14, 0.56);
+
+  --status-ok: #34d399;
+  --status-ok-bg: rgba(52, 211, 153, 0.14);
+  --status-ok-border: rgba(52, 211, 153, 0.36);
+
+  --status-warn: #fbbf24;
+  --status-warn-bg: rgba(251, 191, 36, 0.15);
+  --status-warn-border: rgba(251, 191, 36, 0.42);
+
+  --status-danger: #f87171;
+  --status-danger-bg: rgba(248, 113, 113, 0.16);
+  --status-danger-border: rgba(248, 113, 113, 0.45);
+
+  --status-info: #60a5fa;
+  --status-info-bg: rgba(96, 165, 250, 0.16);
+  --status-info-border: rgba(96, 165, 250, 0.38);
+
+  --diff-add-bg: rgba(46, 160, 67, 0.2);
+  --diff-add-text: #7ee787;
+  --diff-del-bg: rgba(248, 81, 73, 0.2);
+  --diff-del-text: #ffa198;
+  --diff-hunk-bg: rgba(59, 130, 246, 0.14);
+
+  --shadow-subtle: 0 1px 3px rgba(0, 0, 0, 0.28);
+  --shadow-elevated: 0 14px 36px rgba(0, 0, 0, 0.48);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --transition-fast: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

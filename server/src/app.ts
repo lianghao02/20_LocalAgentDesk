@@ -5,6 +5,7 @@ import {
   type ProviderManagerOptions,
 } from './adapters/index.js';
 import { ApprovalGate } from './approval/index.js';
+import { CliSetupService } from './cli-setup/index.js';
 import {
   LOOPBACK_HOST,
   SecurityConfigError,
@@ -85,6 +86,15 @@ export function createApplication(
     worktreesDir: config.worktreesDir,
     maxInlineDiffBytes: config.maxInlineDiffBytes,
   });
+  const cliSetupService = new CliSetupService({
+    config,
+    auditStore,
+    cliConfigStore: auditStore,
+    providerManager,
+    env: options.env,
+    now: options.now,
+  });
+  cliSetupService.restorePersistedBindings();
 
   const deps: ServerDependencies = {
     config,
@@ -94,6 +104,7 @@ export function createApplication(
     approvalGate,
     handoffService,
     gitEngine,
+    cliSetupService,
   };
 
   const server = createLocalServer(deps);

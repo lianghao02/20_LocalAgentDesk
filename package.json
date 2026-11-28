@@ -17,6 +17,7 @@
     "build": "tsc -b shared server && npm run build --workspace=web",
     "test": "npm run test --workspace=server",
     "start:server": "tsx server/src/index.ts",
+    "dev:web": "npm run dev --workspace=web",
     "clean": "node -e \"const fs=require('node:fs');for(const p of ['shared/dist','server/dist','web/dist','shared/tsconfig.tsbuildinfo','server/tsconfig.tsbuildinfo'])fs.rmSync(p,{recursive:true,force:true});\""
   },
   "devDependencies": {

@@ -4,16 +4,19 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import type {
-  AgentStreamEvent,
-  ApprovalDecision,
-  ApprovalRequest,
-  AuditLogEntry,
-  DangerCheckResult,
-  FileDiffSummary,
-  ProjectWhitelistEntry,
-  Thread,
-  Turn,
+import {
+  extractMeetingConclusionAndBrief,
+  formatMeetingTurnPrompt,
+  parseMeetingTurnPrompt,
+  type AgentStreamEvent,
+  type ApprovalDecision,
+  type ApprovalRequest,
+  type AuditLogEntry,
+  type DangerCheckResult,
+  type FileDiffSummary,
+  type ProjectWhitelistEntry,
+  type Thread,
+  type Turn,
 } from '@local-agent-desk/shared';
 import {
   DEFAULT_DANGEROUS_COMMAND_RULES,
@@ -35,10 +38,20 @@ import {
   ProviderManager,
   assertSafeCliArgs,
   buildAcpPermissionResponse,
+  buildLocalConversationMemory,
+  buildMeetingProjectBrief,
+  buildMeetingSpeakerContext,
+  buildMeetingSteps,
   buildSafeCodexSessionPolicy,
+  composePromptWithContext,
+  createReadOnlyMeetingApprovalGate,
+  DEFAULT_LOCAL_MEMORY_LIMITS,
   extractModelsFromAcpSession,
   isProcessAlive,
+  isPureAcpReadRequest,
   killProcessTree,
+  resolveMeetingTargetProject,
+  sanitizeMeetingNoCodeOutput,
 } from './index.js';
 
 function normalizeForMatch(p: string): string {
@@ -946,6 +959,355 @@ test('安全加固：buildAcpPermissionResponse 永不選取 allow_always，且 
     assert.equal(acpSeenRequests[0]?.status, 'pending');
   } finally {
     approvalGate.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('buildLocalConversationMemory 與 composePromptWithContext：三層本機記憶組裝與字數預算保護', () => {
+  const project: ProjectWhitelistEntry = {
+    id: 'proj-mem',
+    name: 'MemoryRepo',
+    rootPath: 'D:/temp/MemoryRepo',
+    isGitRepo: true,
+    defaultBranch: 'main',
+    addedAt: '2026-11-26T00:00:00.000Z',
+    lastOpenedAt: '2026-11-26T00:00:00.000Z',
+  };
+  const thread = createSampleThread({
+    id: 'thr-mem',
+    projectId: project.id,
+    provider: 'agy',
+    worktreePath: 'D:/temp/.worktrees/wt-1',
+  });
+
+  // 模擬 8 輪歷史對話（涵蓋早期摘要與近期 6 輪完整視窗，且包含 1 輪失敗雜訊應自動略過）
+  const previousTurns: Turn[] = [
+    ...Array.from({ length: 8 }, (_, idx) => ({
+      id: `turn-${idx + 1}`,
+      threadId: thread.id,
+      turnNumber: idx + 1,
+      provider: (idx % 2 === 0 ? 'codex' : 'agy') as Turn['provider'],
+      modelId: null,
+      prompt: `第 ${idx + 1} 輪問題`,
+      attachments: [],
+      assistantText: `第 ${idx + 1} 輪回答內容`,
+      status: 'completed' as const,
+      startedAt: '2026-11-26T00:00:00.000Z',
+      completedAt: '2026-11-26T00:01:00.000Z',
+    })),
+    {
+      id: 'turn-aborted',
+      threadId: thread.id,
+      turnNumber: 9,
+      provider: 'codex',
+      modelId: null,
+      prompt: '被中斷的雜訊提問',
+      attachments: [],
+      assistantText: '',
+      status: 'aborted',
+      startedAt: '2026-11-26T00:02:00.000Z',
+      completedAt: '2026-11-26T00:02:05.000Z',
+    },
+  ];
+
+  const changedFiles: FileDiffSummary[] = [
+    {
+      filePath: 'src/app.ts',
+      status: 'modified',
+      additions: 12,
+      deletions: 3,
+      isBinary: false,
+    },
+  ];
+
+  const memory = buildLocalConversationMemory({
+    project,
+    thread,
+    previousTurns,
+    changedFiles,
+    latestCheckpoint: {
+      id: 'cp-8',
+      threadId: thread.id,
+      turnId: 'turn-8',
+      turnNumber: 8,
+      refName: 'refs/local-agent-desk/checkpoints/thr-mem/turn-8',
+      commitHash: 'abcdef123456',
+      parentHash: null,
+      worktreePath: 'D:/temp/.worktrees/wt-1',
+      changedFilesCount: 1,
+      summary: '調整版面',
+      createdAt: '2026-11-26T00:01:00.000Z',
+    },
+    options: { recentTurnsLimit: 6, maxTotalChars: 4_000 },
+  });
+
+  assert.ok(memory);
+  assert.match(memory, /早期回合重點摘要（第 1～2 輪）/);
+  assert.match(memory, /近期完整對話/);
+  assert.match(memory, /第 8 輪回答內容/);
+  assert.match(memory, /目前工作區實況對齊/);
+  assert.match(memory, /src\/app\.ts/);
+  assert.doesNotMatch(memory, /被中斷的雜訊提問/);
+
+  const composed = composePromptWithContext('請把第 8 輪再改精簡', null, [], memory);
+  assert.match(composed, /\[本機對話記憶與工作區脈絡\]/);
+  assert.match(composed, /\[使用者本次新指令\]\n請把第 8 輪再改精簡/);
+});
+
+test('雙 AI 會議室：預設記憶預算提升、禁出程式碼協議、輪流步驟與強制唯讀硬攔截', async () => {
+  // 1. 預設本機記憶預算已升級至 48,000 字元 / 10 輪 / 6,000 單則字元
+  assert.equal(DEFAULT_LOCAL_MEMORY_LIMITS.maxTotalChars, 48_000);
+  assert.equal(DEFAULT_LOCAL_MEMORY_LIMITS.recentTurnsLimit, 10);
+  assert.equal(DEFAULT_LOCAL_MEMORY_LIMITS.maxMessageChars, 6_000);
+
+  // 2. 會議標記格式化與還原解析
+  const formattedPrompt = formatMeetingTurnPrompt({
+    meetingId: 'mtg_test01',
+    round: 1,
+    totalRounds: 2,
+    step: 1,
+    totalSteps: 4,
+    stage: '提案與需求釐清',
+    speakerRole: 'A',
+    noCode: true,
+    topic: '釐清權限設計與資料邊界',
+  });
+  const parsed = parseMeetingTurnPrompt(formattedPrompt);
+  assert.ok(parsed);
+  assert.equal(parsed.meetingId, 'mtg_test01');
+  assert.equal(parsed.round, 1);
+  assert.equal(parsed.totalRounds, 2);
+  assert.equal(parsed.step, 1);
+  assert.equal(parsed.totalSteps, 4);
+  assert.equal(parsed.stage, '提案與需求釐清');
+  assert.equal(parsed.speakerRole, 'A');
+  assert.equal(parsed.noCode, true);
+  assert.equal(parsed.topic, '釐清權限設計與資料邊界');
+
+  // 3. 2 輪共 4 次決定式輪流步驟與禁出程式碼公約注入
+  const steps = buildMeetingSteps({
+    rounds: 2,
+    speakerA: { provider: 'agy', modelId: null },
+    speakerB: { provider: 'codex', modelId: null },
+  });
+  assert.equal(steps.length, 4);
+  assert.deepEqual(
+    steps.map((s) => `${s.provider}:${s.stage}`),
+    [
+      'agy:提案與需求釐清',
+      'codex:批判審查與風險質疑',
+      'agy:回應修正與取捨收斂',
+      'codex:白話結論與執行交辦單',
+    ],
+  );
+
+  // 3.5 白話結論與交辦單解析（支援標準三段標題與無標題優雅補全）
+  const structuredBundle = extractMeetingConclusionAndBrief(
+    [
+      '### 白話結論（我們決定怎麼做）',
+      '先做最核心的唯讀保護，再逐步開放寫入。',
+      '### 接下來要做什麼',
+      '1. 先修白名單檢查\n2. 跑完整測試',
+      '### 交辦給執行助手的指令',
+      '請先讀取 security-guard.ts，補上邊界測試並回報結果。',
+    ].join('\n'),
+    '討論權限設計',
+  );
+  assert.match(structuredBundle.plainConclusion, /先做最核心的唯讀保護/);
+  assert.match(structuredBundle.nextActions, /先修白名單檢查/);
+  assert.match(structuredBundle.executionBrief, /讀取 security-guard\.ts/);
+
+  const fallbackBundle = extractMeetingConclusionAndBrief(
+    '兩邊討論完覺得先把設定集中再開始改版。',
+    '重整設定檔',
+  );
+  assert.match(fallbackBundle.plainConclusion, /先把設定集中/);
+  assert.match(fallbackBundle.executionBrief, /重整設定檔/);
+
+  const step2Ctx = buildMeetingSpeakerContext({
+    topic: '釐清權限設計與資料邊界',
+    stepPlan: steps[1]!,
+    speakerA: { provider: 'agy', modelId: null },
+    speakerB: { provider: 'codex', modelId: null },
+    transcript: [
+      {
+        round: 1,
+        step: 1,
+        stage: steps[0]!.stage,
+        speakerRole: 'A',
+        provider: 'agy',
+        content: '建議先切分唯讀討論與寫入執行兩個階段。',
+      },
+    ],
+    noCode: true,
+    baseMemoryContext: '[目前工作區實況對齊]\n- 專案名稱：Demo',
+  });
+  assert.match(step2Ctx.meetingMemoryContext, /嚴禁輸出程式碼/);
+  assert.match(step2Ctx.meetingMemoryContext, /強制唯讀/);
+  assert.match(step2Ctx.meetingMemoryContext, /建議先切分唯讀討論與寫入執行兩個階段/);
+  assert.match(step2Ctx.speakerPrompt, /嚴禁輸出任何程式碼片段/);
+
+  // 4. 強制唯讀閘門：即使在 auto-accept-safe-edits 執行緒下，會議模式寫檔也立即被 policy-guard 擋下且不寫入硬碟
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lad-meeting-ro-'));
+  const config = loadServerConfig({ dbPath: ':memory:' });
+  const securityGuard = createTestSecurityGuard();
+  const baseGate = new ApprovalGate({ securityGuard, approvalTimeoutMs: 5_000 });
+  const roGate = createReadOnlyMeetingApprovalGate(baseGate);
+  const manager = new ProviderManager({
+    config,
+    approvalGate: baseGate,
+    securityGuard,
+    adapters: { mock: new MockAdapter({ stepDelayMs: 0 }) },
+  });
+
+  try {
+    const directDecision = await roGate.requestApproval({
+      threadId: 'thr-ro',
+      turnId: 'turn-ro',
+      provider: 'mock',
+      actionType: 'file_write',
+      title: '寫入 demo.txt',
+      description: '測試會議唯讀阻擋',
+      targetPaths: [path.join(tmpDir, 'demo.txt')],
+      projectRoot: tmpDir,
+      approvalMode: 'auto-accept-safe-edits',
+    });
+    assert.equal(directDecision.decision, 'reject');
+    assert.equal(directDecision.decidedBy, 'policy-guard');
+    assert.match(directDecision.reason ?? '', /唯讀/);
+
+    const thread = createSampleThread({
+      id: 'thr-meeting-ro',
+      provider: 'mock',
+      approvalMode: 'auto-accept-safe-edits',
+    });
+    const turn: Turn = {
+      id: 'turn-meeting-write',
+      threadId: thread.id,
+      turnNumber: 1,
+      provider: 'mock',
+      modelId: 'mock-balanced-v1',
+      prompt: 'write:should-not-exist.txt content:hello',
+      attachments: [],
+      assistantText: '',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      completedAt: null,
+    };
+
+    const writeAttemptRes = await manager.startTurn(
+      {
+        thread,
+        turn,
+        projectRoot: tmpDir,
+        cwd: tmpDir,
+        prompt: turn.prompt,
+        attachments: [],
+        modelId: 'mock-balanced-v1',
+        readOnlyMeeting: true,
+      },
+      () => {},
+    );
+    assert.equal(writeAttemptRes.status, 'completed');
+    assert.match(writeAttemptRes.assistantText, /唯讀|已取消寫入/);
+    await assert.rejects(() => fs.access(path.join(tmpDir, 'should-not-exist.txt')));
+
+    // 確認 MockAdapter 會議討論回覆不含程式碼區塊（```）
+    const chatTurn: Turn = {
+      ...turn,
+      id: 'turn-meeting-chat',
+      turnNumber: 2,
+      prompt: step2Ctx.speakerPrompt,
+    };
+    const meetingReply = await manager.startTurn(
+      {
+        thread,
+        turn: chatTurn,
+        projectRoot: tmpDir,
+        cwd: tmpDir,
+        prompt: chatTurn.prompt,
+        attachments: [],
+        modelId: 'mock-balanced-v1',
+        readOnlyMeeting: true,
+      },
+      () => {},
+    );
+    assert.equal(meetingReply.status, 'completed');
+    assert.doesNotMatch(meetingReply.assistantText, /```/);
+    assert.match(meetingReply.assistantText, /盲點|風險/);
+
+    // 5. Codex 唯讀會議強制降級為 read-only 沙箱 + untrusted
+    const codexMeetingPolicy = buildSafeCodexSessionPolicy('auto-accept-safe-edits', true);
+    assert.equal(codexMeetingPolicy.sandbox, 'read-only');
+    assert.equal(codexMeetingPolicy.approvalPolicy, 'untrusted');
+
+    // 6. ACP 純讀檔偵測（含 GitHub 路徑不誤判為 git_write，但寫檔與指令一律拒絕）
+    assert.equal(
+      isPureAcpReadRequest({
+        kind: 'read',
+        name: 'read_file',
+        title: 'File D:/Development/GitHub/20_LocalAgentDesk/AGENTS.md',
+      }),
+      true,
+    );
+    assert.equal(
+      isPureAcpReadRequest({ kind: 'edit', name: 'write_file', title: 'Write AGENTS.md' }),
+      false,
+    );
+    assert.equal(
+      isPureAcpReadRequest({ kind: 'read', name: 'read_file' }, 'cat AGENTS.md'),
+      false,
+    );
+
+    // 7. 後端強制禁出程式碼過濾
+    const sanitized = sanitizeMeetingNoCodeOutput(
+      '建議先釐清架構：\n```ts\nconst x = 1;\n```\n以上為重點。',
+    );
+    assert.equal(sanitized.strippedCount, 1);
+    assert.doesNotMatch(sanitized.text, /```/);
+    assert.match(sanitized.text, /自動省略一段程式碼區塊/);
+
+    // 8. 唯讀目標專案自動解析（只認白名單，不跳脫）與共用專案快照預讀（自動排除 .env）
+    await fs.writeFile(path.join(tmpDir, 'README.md'), '# Demo Project\n這是會議共用預讀文件。', 'utf8');
+    await fs.writeFile(path.join(tmpDir, '.env'), 'SECRET_KEY=topsecret', 'utf8');
+    const pDownloads: ProjectWhitelistEntry = {
+      id: 'p-dl',
+      name: 'Downloads',
+      rootPath: 'C:\\Users\\demo\\Downloads',
+      isGitRepo: false,
+      defaultBranch: null,
+      addedAt: new Date().toISOString(),
+      lastOpenedAt: new Date().toISOString(),
+    };
+    const pTarget: ProjectWhitelistEntry = {
+      id: 'p-target',
+      name: 'DemoRepo',
+      rootPath: tmpDir,
+      isGitRepo: false,
+      defaultBranch: null,
+      addedAt: new Date().toISOString(),
+      lastOpenedAt: new Date().toISOString(),
+    };
+    assert.equal(
+      resolveMeetingTargetProject(`請討論 ${tmpDir} 這個專案`, pDownloads, [pDownloads, pTarget]).id,
+      'p-target',
+    );
+    assert.equal(
+      resolveMeetingTargetProject('請討論 C:\\Windows\\System32', pDownloads, [pDownloads, pTarget]).id,
+      'p-dl',
+    );
+
+    const brief = await buildMeetingProjectBrief({
+      targetRoot: tmpDir,
+      projectName: 'DemoRepo',
+      securityGuard,
+    });
+    assert.ok(brief);
+    assert.match(brief, /這是會議共用預讀文件/);
+    assert.doesNotMatch(brief, /topsecret/);
+  } finally {
+    baseGate.dispose();
+    await manager.disposeAll();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

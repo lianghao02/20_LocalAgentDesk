@@ -15,6 +15,8 @@ import type {
   AuditSeverity,
   CheckpointInfo,
   DangerCheckResult,
+  ManageableProviderId,
+  ManagedPathRecord,
   ProjectWhitelistEntry,
   ProviderId,
   Thread,
@@ -25,6 +27,7 @@ import type {
 import type {
   AuditQueryResult,
   IAuditStore,
+  ICliConfigStore,
   ThreadUpdatePatch,
   TurnUpdatePatch,
 } from '../contracts.js';
@@ -105,7 +108,7 @@ const DEFAULT_USAGE: TokenUsage = {
 /**
  * 基於 Node.js 24 內建 `node:sqlite`（DatabaseSync）之本機持久化與稽核日誌儲存實作。
  */
-export class SqliteAuditStore implements IAuditStore {
+export class SqliteAuditStore implements IAuditStore, ICliConfigStore {
   private readonly dbPath: string;
   private db: DatabaseSync | null = null;
   private initialized = false;
@@ -265,6 +268,18 @@ export class SqliteAuditStore implements IAuditStore {
       CREATE INDEX IF NOT EXISTS idx_audit_logs_project ON audit_logs(project_id);
       CREATE INDEX IF NOT EXISTS idx_audit_logs_thread ON audit_logs(thread_id);
       CREATE INDEX IF NOT EXISTS idx_audit_logs_severity ON audit_logs(severity);
+
+      CREATE TABLE IF NOT EXISTS cli_bindings (
+        provider TEXT PRIMARY KEY,
+        executable_path TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS managed_path_entries (
+        provider TEXT PRIMARY KEY,
+        directory TEXT NOT NULL,
+        added_at TEXT NOT NULL
+      );
     `);
 
     this.initialized = true;
@@ -855,6 +870,103 @@ export class SqliteAuditStore implements IAuditStore {
       total,
     };
   }
+
+  // ============================================================================
+  // CLI 綁定與本工具管理之使用者級 PATH 紀錄（ICliConfigStore）
+  // ============================================================================
+
+  getCliBinding(provider: ManageableProviderId): string | null {
+    const db = this.getDb();
+    const row = db
+      .prepare('SELECT executable_path FROM cli_bindings WHERE provider = ?')
+      .get(provider) as SqlRow | undefined;
+    return row ? asNullableString(row.executable_path) : null;
+  }
+
+  listCliBindings(): Record<ManageableProviderId, string | null> {
+    const db = this.getDb();
+    const rows = db.prepare('SELECT provider, executable_path FROM cli_bindings').all() as SqlRow[];
+    const result: Record<ManageableProviderId, string | null> = {
+      codex: null,
+      agy: null,
+      gemini: null,
+    };
+    for (const row of rows) {
+      const p = asString(row.provider);
+      if (p === 'codex' || p === 'agy' || p === 'gemini') {
+        result[p] = asNullableString(row.executable_path);
+      }
+    }
+    return result;
+  }
+
+  setCliBinding(provider: ManageableProviderId, executablePath: string): void {
+    const db = this.getDb();
+    db.prepare(
+      `INSERT INTO cli_bindings (provider, executable_path, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(provider) DO UPDATE SET
+         executable_path = excluded.executable_path,
+         updated_at = excluded.updated_at`,
+    ).run(provider, executablePath, new Date().toISOString());
+  }
+
+  deleteCliBinding(provider: ManageableProviderId): boolean {
+    const db = this.getDb();
+    const res = db.prepare('DELETE FROM cli_bindings WHERE provider = ?').run(provider);
+    return Number(res.changes) > 0;
+  }
+
+  getManagedPathEntry(provider: ManageableProviderId): ManagedPathRecord | null {
+    const db = this.getDb();
+    const row = db
+      .prepare('SELECT provider, directory, added_at FROM managed_path_entries WHERE provider = ?')
+      .get(provider) as SqlRow | undefined;
+    if (!row) {
+      return null;
+    }
+    return {
+      provider,
+      directory: asString(row.directory),
+      addedAt: asString(row.added_at),
+    };
+  }
+
+  listManagedPathEntries(): ManagedPathRecord[] {
+    const db = this.getDb();
+    const rows = db
+      .prepare('SELECT provider, directory, added_at FROM managed_path_entries ORDER BY added_at ASC')
+      .all() as SqlRow[];
+    const records: ManagedPathRecord[] = [];
+    for (const row of rows) {
+      const p = asString(row.provider);
+      if (p === 'codex' || p === 'agy' || p === 'gemini') {
+        records.push({
+          provider: p,
+          directory: asString(row.directory),
+          addedAt: asString(row.added_at),
+        });
+      }
+    }
+    return records;
+  }
+
+  saveManagedPathEntry(record: ManagedPathRecord): void {
+    const db = this.getDb();
+    db.prepare(
+      `INSERT INTO managed_path_entries (provider, directory, added_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(provider) DO UPDATE SET
+         directory = excluded.directory,
+         added_at = excluded.added_at`,
+    ).run(record.provider, record.directory, record.addedAt);
+  }
+
+  deleteManagedPathEntry(provider: ManageableProviderId): boolean {
+    const db = this.getDb();
+    const res = db.prepare('DELETE FROM managed_path_entries WHERE provider = ?').run(provider);
+    return Number(res.changes) > 0;
+  }
 }
 
 function mapProjectRow(row: SqlRow): ProjectWhitelistEntry {
@@ -1022,7 +1134,7 @@ function mapAuditLogRow(row: SqlRow): AuditLogEntry {
   return entry;
 }
 
-export function createSqliteAuditStore(dbPath: string): IAuditStore {
+export function createSqliteAuditStore(dbPath: string): SqliteAuditStore {
   const store = new SqliteAuditStore(dbPath);
   store.init();
   return store;

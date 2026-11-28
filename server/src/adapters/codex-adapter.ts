@@ -133,15 +133,21 @@ export function parseCodexModelList(rawResult: unknown): DynamicModelInfo[] {
 
 /**
  * 計算送給 Codex app-server 的安全核准與沙盒參數。
- * 永遠回傳受控的 workspace-write + on-request/untrusted，絕不輸出 danger-full-access 或 full-access。
+ * - 一般對話：回傳受控的 workspace-write + on-request/untrusted。
+ * - 雙 AI 唯讀會議：強制降級為 read-only + untrusted，從底層 CLI 沙盒徹底禁止寫檔。
+ * 絕不輸出 danger-full-access 或 full-access。
  */
-export function buildSafeCodexSessionPolicy(approvalMode: ApprovalMode): {
+export function buildSafeCodexSessionPolicy(
+  approvalMode: ApprovalMode,
+  readOnlyMeeting = false,
+): {
   approvalPolicy: 'on-request' | 'untrusted';
-  sandbox: 'workspace-write';
+  sandbox: 'workspace-write' | 'read-only';
 } {
   // 即使在 auto-accept-safe-edits 模式，仍保持底層 CLI on-request 讓 ApprovalGate 統一審核
-  const approvalPolicy = approvalMode === 'approval-required' ? 'untrusted' : 'on-request';
-  const sandbox = 'workspace-write' as const;
+  const approvalPolicy =
+    readOnlyMeeting || approvalMode === 'approval-required' ? 'untrusted' : 'on-request';
+  const sandbox = readOnlyMeeting ? ('read-only' as const) : ('workspace-write' as const);
 
   if (
     FORBIDDEN_CODEX_POLICIES.has(approvalPolicy.toLowerCase()) ||
@@ -262,7 +268,7 @@ export class CodexAdapter implements IProviderAdapter {
   readonly transport = 'codex-app-server' as const;
 
   private readonly config: ServerConfig;
-  private readonly executableName: string;
+  private executableName: string;
   private readonly launchArgs: readonly string[];
   private readonly probeTimeoutMs: number;
   private readonly activeRuns = new Map<string, ActiveCodexRun>();
@@ -273,6 +279,10 @@ export class CodexAdapter implements IProviderAdapter {
     this.launchArgs = options.argsOverride ?? ['app-server'];
     this.probeTimeoutMs = options.probeTimeoutMs ?? 12_000;
     assertSafeCliArgs(this.launchArgs);
+  }
+
+  setExecutable(executableName: string): void {
+    this.executableName = executableName.trim() || this.config.cliExecutables.codex;
   }
 
   async checkHealth(signal?: AbortSignal): Promise<ProviderHealthStatus> {
@@ -649,7 +659,10 @@ export class CodexAdapter implements IProviderAdapter {
       );
       client.sendNotification('initialized', {});
 
-      const policy = buildSafeCodexSessionPolicy(context.approvalMode);
+      const policy = buildSafeCodexSessionPolicy(
+        context.approvalMode,
+        context.readOnlyMeeting === true,
+      );
       const threadStartResult = asRecord(
         await client.sendRequest(
           'thread/start',
@@ -682,6 +695,7 @@ export class CodexAdapter implements IProviderAdapter {
         context.prompt,
         context.handoffContext,
         context.attachments,
+        context.memoryContext,
       );
 
       await client.sendRequest(

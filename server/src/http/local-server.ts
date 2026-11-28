@@ -5,7 +5,9 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import {
   API_ROUTES,
+  formatMeetingTurnPrompt,
   isApprovalMode,
+  isManageableProviderId,
   isProviderId,
   type AbortTurnResponse,
   type AddProjectRequest,
@@ -21,8 +23,11 @@ import {
   type AuditLogEntry,
   type AuditQueryFilter,
   type AuditSeverity,
+  type BindCliExecutableRequest,
   type CheckpointInfo,
   type CleanupOrphanWorktreesResponse,
+  type CliPathAddRequest,
+  type CliSetupMutationResponse,
   type CreateHandoffRequest,
   type CreateHandoffResponse,
   type CreateThreadRequest,
@@ -30,11 +35,13 @@ import {
   type CreateWorktreeRequest,
   type CreateWorktreeResponse,
   type DoctorResponse,
+  type GetCliSetupResponse,
   type GetDiffSummaryResponse,
   type GetInlineDiffResponse,
   type GetProjectGitStatusResponse,
   type GetThreadDetailResponse,
   type HandoffPayload,
+  type InstallCliRequest,
   type ListApprovalsResponse,
   type ListCheckpointsResponse,
   type ListModelsResponse,
@@ -54,12 +61,15 @@ import {
   type RestoreFileRequest,
   type RestoreFileResponse,
   type ServerInfoResponse,
+  type StartMeetingRequest,
+  type StartMeetingResponse,
   type StartTurnRequest,
   type StartTurnResponse,
   type Thread,
   type ThreadStatus,
   type TokenUsage,
   type Turn,
+  type UninstallCliRequest,
   type UpdateThreadApprovalModeRequest,
   type UpdateThreadApprovalModeResponse,
   type UpdateThreadProviderRequest,
@@ -67,6 +77,16 @@ import {
   type WorktreeInfo,
 } from '@local-agent-desk/shared';
 import { LOOPBACK_HOST, SecurityConfigError } from '../config.js';
+import {
+  buildLocalConversationMemory,
+  buildMeetingProjectBrief,
+  buildMeetingSpeakerContext,
+  buildMeetingSteps,
+  getMeetingSpeakerName,
+  resolveMeetingTargetProject,
+  sanitizeMeetingNoCodeOutput,
+  type MeetingTranscriptEntry,
+} from '../adapters/index.js';
 import type {
   ILocalServer,
   ServerDependencies,
@@ -94,7 +114,7 @@ const FETCH_UNSAFE_PORTS = new Set<number>([
 
 interface ActiveTurnState {
   turnId: string;
-  promise: Promise<void>;
+  promise: Promise<unknown>;
 }
 
 function addTokenUsage(base: TokenUsage, delta: TokenUsage | undefined): TokenUsage {
@@ -150,6 +170,15 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
   let stopped = false;
 
   const activeTurns = new Map<string, ActiveTurnState>();
+  const activeMeetings = new Map<
+    string,
+    {
+      meetingId: string;
+      aborted: boolean;
+      originalProvider: ProviderId;
+      originalModelId: string | null;
+    }
+  >();
   const threadSeqCounters = new Map<string, number>();
   const pendingHandoffs = new Map<string, HandoffPayload>();
   const cleanupListeners: Array<() => void> = [];
@@ -248,6 +277,10 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
       throw new HttpError(404, 'THREAD_NOT_FOUND', `找不到執行緒：${threadId}`);
     }
 
+    const activeMeeting = activeMeetings.get(threadId);
+    if (activeMeeting) {
+      activeMeeting.aborted = true;
+    }
     const active = activeTurns.get(threadId);
     const activeTurnId = active?.turnId ?? null;
 
@@ -360,8 +393,29 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
     attachments: readonly Attachment[];
     modelId: string | null;
     handoffContext: HandoffPayload | null;
-  }): Promise<void> => {
-    const { project, thread, turn, cwd, prompt, attachments, modelId, handoffContext } = params;
+    memoryContext: string | null;
+    readOnlyMeeting?: boolean;
+    readOnlyAllowedRoots?: readonly string[];
+    enforceNoCode?: boolean;
+    skipCheckpoint?: boolean;
+    skipFinalIdleBroadcast?: boolean;
+  }): Promise<{ status: 'completed' | 'aborted' | 'failed'; assistantText: string }> => {
+    const {
+      project,
+      thread,
+      turn,
+      cwd,
+      prompt,
+      attachments,
+      modelId,
+      handoffContext,
+      memoryContext,
+      readOnlyMeeting,
+      readOnlyAllowedRoots,
+      enforceNoCode,
+      skipCheckpoint,
+      skipFinalIdleBroadcast,
+    } = params;
     let accumulatedText = '';
     let accumulatedThought = '';
     let sawTurnCompleted = false;
@@ -378,6 +432,9 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
           attachments,
           modelId,
           handoffContext,
+          memoryContext,
+          readOnlyMeeting,
+          readOnlyAllowedRoots,
         },
         (event) => {
           if (event.type === 'text_delta') {
@@ -408,7 +465,7 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
       );
 
       let checkpointRef: string | undefined;
-      if (result.status === 'completed' && project.isGitRepo) {
+      if (result.status === 'completed' && project.isGitRepo && !skipCheckpoint) {
         try {
           const checkpoint = await deps.gitEngine.createCheckpoint({
             threadId: thread.id,
@@ -460,7 +517,11 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
       }
 
       const completedAt = new Date().toISOString();
-      const finalAssistantText = result.assistantText || accumulatedText;
+      const rawAssistantText = result.assistantText || accumulatedText;
+      const sanitizedResult = enforceNoCode
+        ? sanitizeMeetingNoCodeOutput(rawAssistantText)
+        : { text: rawAssistantText, strippedCount: 0 };
+      const finalAssistantText = sanitizedResult.text;
       const finalThoughtText = result.thoughtText ?? (accumulatedThought || undefined);
 
       deps.auditStore.updateTurn(turn.id, {
@@ -474,7 +535,7 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
         durationMs: result.durationMs ?? Date.now() - startedMs,
       });
 
-      if (!sawTurnCompleted) {
+      if (!sawTurnCompleted || sanitizedResult.strippedCount > 0) {
         emitAndPersistStreamEvent({
           id: crypto.randomUUID(),
           threadId: thread.id,
@@ -491,13 +552,20 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
       }
 
       const latestThread = deps.auditStore.getThread(thread.id) ?? thread;
-      const updatedThread = deps.auditStore.updateThread(thread.id, {
-        status: result.status === 'failed' ? 'error' : 'idle',
-        totalUsage: addTokenUsage(latestThread.totalUsage, result.usage),
-        updatedAt: completedAt,
-      });
-      if (updatedThread) {
-        wsHub.broadcastGlobal({ type: 'thread_updated', thread: updatedThread });
+      if (!skipFinalIdleBroadcast) {
+        const updatedThread = deps.auditStore.updateThread(thread.id, {
+          status: result.status === 'failed' ? 'error' : 'idle',
+          totalUsage: addTokenUsage(latestThread.totalUsage, result.usage),
+          updatedAt: completedAt,
+        });
+        if (updatedThread) {
+          wsHub.broadcastGlobal({ type: 'thread_updated', thread: updatedThread });
+        }
+      } else {
+        deps.auditStore.updateThread(thread.id, {
+          totalUsage: addTokenUsage(latestThread.totalUsage, result.usage),
+          updatedAt: completedAt,
+        });
       }
 
       recordAudit({
@@ -514,8 +582,10 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
           status: result.status,
           durationMs: result.durationMs,
           checkpointRef,
+          ...(readOnlyMeeting ? { readOnlyMeeting: true } : {}),
         },
       });
+      return { status: result.status, assistantText: finalAssistantText };
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
       const completedAt = new Date().toISOString();
@@ -556,12 +626,14 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
         durationMs,
       });
 
-      const updatedThread = deps.auditStore.updateThread(thread.id, {
-        status: 'error',
-        updatedAt: completedAt,
-      });
-      if (updatedThread) {
-        wsHub.broadcastGlobal({ type: 'thread_updated', thread: updatedThread });
+      if (!skipFinalIdleBroadcast) {
+        const updatedThread = deps.auditStore.updateThread(thread.id, {
+          status: 'error',
+          updatedAt: completedAt,
+        });
+        if (updatedThread) {
+          wsHub.broadcastGlobal({ type: 'thread_updated', thread: updatedThread });
+        }
       }
 
       recordAudit({
@@ -575,6 +647,7 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
         actor: 'system',
         summary: `回合 #${turn.turnNumber} 執行發生錯誤：${errorMessage}`,
       });
+      return { status: 'failed', assistantText: accumulatedText };
     } finally {
       activeTurns.delete(thread.id);
     }
@@ -617,6 +690,140 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
       wsHub.broadcastGlobal({ type: 'doctor_updated', providers });
       sendJson(res, 200, payload);
       return;
+    }
+
+    // 2.5 CLI 一鍵安裝、掃描綁定與安全 Windows 使用者級 PATH 管理（/api/cli-setup）
+    if (pathname === API_ROUTES.CLI_SETUP || pathname.startsWith(`${API_ROUTES.CLI_SETUP}/`)) {
+      const cliSetup = deps.cliSetupService;
+      if (!cliSetup) {
+        throw new HttpError(501, 'CLI_SETUP_UNAVAILABLE', '目前伺服器未啟用本機 CLI 管理服務');
+      }
+
+      if (method === 'GET' && pathname === API_ROUTES.CLI_SETUP) {
+        const scan =
+          url.searchParams.get('scan') === 'true' || url.searchParams.get('scan') === '1';
+        const payload: GetCliSetupResponse = {
+          checkedAt: new Date().toISOString(),
+          userPathSupported: cliSetup.userPathSupported,
+          providers: await cliSetup.getAllSetupInfo({ scan }),
+        };
+        sendJson(res, 200, payload);
+        return;
+      }
+
+      if (method === 'POST' && pathname === `${API_ROUTES.CLI_SETUP}/scan`) {
+        const payload: GetCliSetupResponse = {
+          checkedAt: new Date().toISOString(),
+          userPathSupported: cliSetup.userPathSupported,
+          providers: await cliSetup.getAllSetupInfo({ scan: true }),
+        };
+        sendJson(res, 200, payload);
+        return;
+      }
+
+      const cliActionMatch =
+        /^\/api\/cli-setup\/([^/]+)\/(bind|path\/add|path\/remove|install|uninstall)$/.exec(
+          pathname,
+        );
+      if (cliActionMatch) {
+        const rawProvider = decodePathParam(cliActionMatch[1]!);
+        const action = cliActionMatch[2]!;
+        if (!isManageableProviderId(rawProvider)) {
+          throw new HttpError(
+            400,
+            'INVALID_CLI_PROVIDER',
+            '僅支援管理真實本機助手（codex / agy / gemini）',
+          );
+        }
+
+        const buildMutationResponse = async (outcome: {
+          setup: CliSetupMutationResponse['setup'];
+          message: string;
+          output?: string;
+          durationMs?: number;
+        }): Promise<CliSetupMutationResponse> => {
+          const [providers, setupProviders] = await Promise.all([
+            deps.providerManager.checkAllHealth(),
+            cliSetup.getAllSetupInfo({ scan: false }),
+          ]);
+          wsHub.broadcastGlobal({ type: 'doctor_updated', providers });
+          return {
+            provider: rawProvider,
+            setup: outcome.setup,
+            providers,
+            setupProviders,
+            message: outcome.message,
+            ...(outcome.output ? { output: outcome.output } : {}),
+            ...(outcome.durationMs !== undefined ? { durationMs: outcome.durationMs } : {}),
+          };
+        };
+
+        try {
+          if (action === 'bind' && method === 'POST') {
+            const body = await readJsonBody<BindCliExecutableRequest>(req, maxBodyBytes);
+            if (typeof body.executablePath !== 'string' || body.executablePath.trim().length === 0) {
+              throw new HttpError(400, 'INVALID_EXECUTABLE_PATH', '請提供有效的執行檔完整路徑');
+            }
+            const outcome = await cliSetup.bindExecutable(rawProvider, body.executablePath);
+            sendJson(res, 200, await buildMutationResponse(outcome));
+            return;
+          }
+
+          if (action === 'bind' && method === 'DELETE') {
+            const outcome = await cliSetup.unbindExecutable(rawProvider);
+            sendJson(res, 200, await buildMutationResponse(outcome));
+            return;
+          }
+
+          if (action === 'path/add' && method === 'POST') {
+            const body = await readJsonBody<CliPathAddRequest>(req, maxBodyBytes).catch(
+              () => ({}) as CliPathAddRequest,
+            );
+            const outcome = await cliSetup.addToUserPath(rawProvider, body.directory);
+            sendJson(res, 200, await buildMutationResponse(outcome));
+            return;
+          }
+
+          if (action === 'path/remove' && method === 'POST') {
+            const outcome = await cliSetup.removeFromUserPath(rawProvider);
+            sendJson(res, 200, await buildMutationResponse(outcome));
+            return;
+          }
+
+          if (action === 'install' && method === 'POST') {
+            req.setTimeout(660_000);
+            res.setTimeout(660_000);
+            const body = await readJsonBody<InstallCliRequest>(req, maxBodyBytes).catch(
+              () => ({}) as InstallCliRequest,
+            );
+            const outcome = await cliSetup.installCli(rawProvider, {
+              addToPath: body.addToPath,
+            });
+            sendJson(res, 200, await buildMutationResponse(outcome));
+            return;
+          }
+
+          if (action === 'uninstall' && method === 'POST') {
+            const body = await readJsonBody<UninstallCliRequest>(req, maxBodyBytes).catch(
+              () => ({}) as UninstallCliRequest,
+            );
+            const outcome = await cliSetup.uninstallCli(rawProvider, {
+              removeManagedPath: body.removeManagedPath,
+            });
+            sendJson(res, 200, await buildMutationResponse(outcome));
+            return;
+          }
+        } catch (err) {
+          if (err instanceof HttpError) {
+            throw err;
+          }
+          throw new HttpError(
+            400,
+            'CLI_SETUP_ERROR',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
     }
 
     // 3. GET /api/models
@@ -1052,8 +1259,8 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
       if (!thread) {
         throw new HttpError(404, 'THREAD_NOT_FOUND', `找不到執行緒：${threadId}`);
       }
-      if (activeTurns.has(threadId)) {
-        throw new HttpError(409, 'TURN_ALREADY_RUNNING', '該執行緒已有執行中的回合');
+      if (activeTurns.has(threadId) || activeMeetings.has(threadId)) {
+        throw new HttpError(409, 'TURN_ALREADY_RUNNING', '該執行緒已有執行中的回合或雙 AI 會議');
       }
 
       const project = deps.auditStore.getProject(thread.projectId);
@@ -1145,6 +1352,22 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
       }
 
       const cwd = thread.worktreePath ?? project.rootPath;
+      let memoryContext: string | null = null;
+      if (body.includeHistory !== false && !handoffContext) {
+        const changedFiles = project.isGitRepo
+          ? await deps.gitEngine.getDiffSummary(cwd).catch(() => [])
+          : [];
+        const checkpoints = project.isGitRepo ? deps.auditStore.listCheckpoints(threadId) : [];
+        const latestCheckpoint = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1]! : null;
+        memoryContext = buildLocalConversationMemory({
+          project,
+          thread: updatedThread,
+          previousTurns: existingTurns,
+          changedFiles,
+          latestCheckpoint,
+        });
+      }
+
       const promise = executeTurnInBackground({
         project,
         thread: updatedThread,
@@ -1154,10 +1377,291 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
         attachments,
         modelId: resolvedModel.modelId,
         handoffContext,
+        memoryContext,
       });
       activeTurns.set(threadId, { turnId: savedTurn.id, promise });
 
       const payload: StartTurnResponse = { turn: savedTurn };
+      sendJson(res, 202, payload);
+      return;
+    }
+
+    // 6.5 雙 AI 會議室（唯讀、禁出程式碼、決定式輪流釐清）
+    const threadMeetingMatch = /^\/api\/threads\/([^/]+)\/meeting$/.exec(pathname);
+    if (threadMeetingMatch && method === 'POST') {
+      const threadId = decodePathParam(threadMeetingMatch[1]!);
+      const thread = deps.auditStore.getThread(threadId);
+      if (!thread) {
+        throw new HttpError(404, 'THREAD_NOT_FOUND', `找不到執行緒：${threadId}`);
+      }
+      if (activeTurns.has(threadId) || activeMeetings.has(threadId)) {
+        throw new HttpError(409, 'TURN_ALREADY_RUNNING', '該執行緒目前已有執行中的對話或雙 AI 會議');
+      }
+
+      const project = deps.auditStore.getProject(thread.projectId);
+      if (!project) {
+        throw new HttpError(404, 'PROJECT_NOT_FOUND', `找不到所屬專案：${thread.projectId}`);
+      }
+
+      const body = await readJsonBody<StartMeetingRequest>(req, maxBodyBytes);
+      const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
+      if (!topic) {
+        throw new HttpError(400, 'EMPTY_MEETING_TOPIC', '會議議題 topic 不得為空');
+      }
+
+      const rawRounds = typeof body.rounds === 'number' && Number.isFinite(body.rounds) ? body.rounds : 2;
+      const rounds = Math.min(3, Math.max(1, Math.floor(rawRounds)));
+      const noCode = body.noCode !== false;
+      const includeHistory = body.includeHistory !== false;
+
+      const speakerA = {
+        provider: body.speakerA?.provider ?? 'agy',
+        modelId: body.speakerA?.modelId ?? null,
+      };
+      const speakerB = {
+        provider: body.speakerB?.provider ?? 'codex',
+        modelId: body.speakerB?.modelId ?? null,
+      };
+
+      if (!isProviderId(speakerA.provider) || !isProviderId(speakerB.provider)) {
+        throw new HttpError(400, 'INVALID_PROVIDER', '會議參與者 provider 無效');
+      }
+
+      const steps = buildMeetingSteps({ rounds, speakerA, speakerB });
+      const meetingId = `mtg_${crypto.randomUUID().slice(0, 8)}`;
+      const meetingState = {
+        meetingId,
+        aborted: false,
+        originalProvider: thread.provider,
+        originalModelId: thread.modelId,
+      };
+      activeMeetings.set(threadId, meetingState);
+
+      const allWhitelistedProjects = deps.auditStore.listProjects();
+      const meetingProject = resolveMeetingTargetProject(topic, project, allWhitelistedProjects);
+      const readOnlyAllowedRoots = allWhitelistedProjects.map((item) => item.rootPath);
+      const meetingCwd =
+        meetingProject.id === project.id
+          ? (thread.worktreePath ?? project.rootPath)
+          : meetingProject.rootPath;
+
+      const projectBrief = await buildMeetingProjectBrief({
+        targetRoot: meetingCwd,
+        projectName: meetingProject.name,
+        securityGuard: deps.securityGuard,
+        allowedWorktreeRoot: meetingProject.id === project.id ? thread.worktreePath : null,
+      });
+
+      const existingTurnsBeforeMeeting = deps.auditStore.listTurns(threadId);
+      let baseMemoryContext: string | null = null;
+      if (includeHistory) {
+        const changedFiles = meetingProject.isGitRepo
+          ? await deps.gitEngine.getDiffSummary(meetingCwd).catch(() => [])
+          : [];
+        const checkpoints = project.isGitRepo ? deps.auditStore.listCheckpoints(threadId) : [];
+        const latestCheckpoint = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1]! : null;
+        baseMemoryContext = buildLocalConversationMemory({
+          project: meetingProject,
+          thread,
+          previousTurns: existingTurnsBeforeMeeting,
+          changedFiles,
+          latestCheckpoint,
+        });
+      }
+
+      recordAudit({
+        category: 'turn',
+        action: 'meeting.start',
+        projectId: project.id,
+        threadId,
+        provider: speakerA.provider,
+        actor: 'user',
+        summary: `啟動雙 AI 唯讀會議（${getMeetingSpeakerName(speakerA.provider, 'A')} ↔ ${getMeetingSpeakerName(speakerB.provider, 'B')}，共 ${rounds} 輪／${steps.length} 次發言，禁出程式碼：${noCode ? '是' : '否'}）`,
+        metadata: { meetingId, rounds, totalSteps: steps.length, noCode, speakerA, speakerB },
+      });
+
+      const runningThreadInit = deps.auditStore.updateThread(threadId, {
+        status: 'running',
+        updatedAt: new Date().toISOString(),
+      });
+      if (runningThreadInit) {
+        wsHub.broadcastGlobal({ type: 'thread_updated', thread: runningThreadInit });
+      }
+
+      void (async () => {
+        const transcript: MeetingTranscriptEntry[] = [];
+        let finalStatus: 'completed' | 'aborted' | 'failed' = 'completed';
+
+        try {
+          for (const stepPlan of steps) {
+            if (meetingState.aborted) {
+              finalStatus = 'aborted';
+              break;
+            }
+
+            const resolvedModel = await deps.providerManager.resolveModelForThread(
+              stepPlan.provider,
+              stepPlan.modelId,
+            );
+            const stepNow = new Date().toISOString();
+            const currentTurns = deps.auditStore.listTurns(threadId);
+            const displayPrompt = formatMeetingTurnPrompt({
+              meetingId,
+              round: stepPlan.round,
+              totalRounds: stepPlan.totalRounds,
+              step: stepPlan.step,
+              totalSteps: stepPlan.totalSteps,
+              stage: stepPlan.stage,
+              speakerRole: stepPlan.speakerRole,
+              noCode,
+              topic,
+            });
+
+            const turn: Turn = {
+              id: crypto.randomUUID(),
+              threadId,
+              turnNumber: currentTurns.length + 1,
+              provider: stepPlan.provider,
+              modelId: resolvedModel.modelId,
+              prompt: displayPrompt,
+              attachments: [],
+              assistantText: '',
+              status: 'running',
+              startedAt: stepNow,
+              completedAt: null,
+            };
+
+            const savedTurn = deps.auditStore.createTurn(turn);
+            const stepThread = deps.auditStore.updateThread(threadId, {
+              provider: stepPlan.provider,
+              modelId: resolvedModel.modelId,
+              modelFallbackWarning: resolvedModel.fallbackWarning,
+              status: 'running',
+              lastTurnAt: stepNow,
+              updatedAt: stepNow,
+            })!;
+            wsHub.broadcastGlobal({ type: 'thread_updated', thread: stepThread });
+
+            const { speakerPrompt, meetingMemoryContext } = buildMeetingSpeakerContext({
+              topic,
+              stepPlan,
+              speakerA,
+              speakerB,
+              transcript,
+              noCode,
+              baseMemoryContext,
+              projectBrief,
+            });
+
+            const stepPromise = executeTurnInBackground({
+              project: meetingProject,
+              thread: stepThread,
+              turn: savedTurn,
+              cwd: meetingCwd,
+              prompt: speakerPrompt,
+              attachments: [],
+              modelId: resolvedModel.modelId,
+              handoffContext: null,
+              memoryContext: meetingMemoryContext,
+              readOnlyMeeting: true,
+              readOnlyAllowedRoots,
+              enforceNoCode: noCode,
+              skipCheckpoint: true,
+              skipFinalIdleBroadcast: true,
+            });
+            activeTurns.set(threadId, { turnId: savedTurn.id, promise: stepPromise });
+
+            const outcome = await stepPromise;
+            if (meetingState.aborted || outcome.status === 'aborted') {
+              finalStatus = 'aborted';
+              break;
+            }
+            if (outcome.status === 'failed') {
+              finalStatus = 'failed';
+              break;
+            }
+            if (outcome.assistantText.trim().length === 0) {
+              const emptyMsg =
+                '此席次未產出有效討論正文（可能因嘗試存取白名單外目錄、引擎權限受限或模型回傳空白），會議已暫停避免後續席次在缺乏依據下繼續討論；請確認目標專案已在左側「我的資料夾」白名單中，再重新啟動會議。';
+              const failedAt = new Date().toISOString();
+              deps.auditStore.updateTurn(savedTurn.id, {
+                status: 'failed',
+                errorMessage: emptyMsg,
+                completedAt: failedAt,
+              });
+              emitAndPersistStreamEvent({
+                id: crypto.randomUUID(),
+                threadId,
+                turnId: savedTurn.id,
+                provider: stepPlan.provider,
+                timestamp: failedAt,
+                seq: nextThreadSeq(threadId),
+                type: 'error',
+                code: 'MEETING_EMPTY_RESPONSE',
+                message: emptyMsg,
+                recoverable: true,
+              });
+              emitAndPersistStreamEvent({
+                id: crypto.randomUUID(),
+                threadId,
+                turnId: savedTurn.id,
+                provider: stepPlan.provider,
+                timestamp: failedAt,
+                seq: nextThreadSeq(threadId),
+                type: 'turn_completed',
+                status: 'failed',
+                finalText: '',
+                durationMs: Date.now() - Date.parse(stepNow),
+              });
+              finalStatus = 'failed';
+              break;
+            }
+
+            transcript.push({
+              round: stepPlan.round,
+              step: stepPlan.step,
+              stage: stepPlan.stage,
+              speakerRole: stepPlan.speakerRole,
+              provider: stepPlan.provider,
+              content: outcome.assistantText,
+            });
+          }
+        } finally {
+          activeMeetings.delete(threadId);
+          const finishedAt = new Date().toISOString();
+          const restoredThread = deps.auditStore.updateThread(threadId, {
+            provider: meetingState.originalProvider,
+            modelId: meetingState.originalModelId,
+            status: finalStatus === 'failed' ? 'error' : 'idle',
+            updatedAt: finishedAt,
+          });
+          if (restoredThread) {
+            wsHub.broadcastGlobal({ type: 'thread_updated', thread: restoredThread });
+          }
+          recordAudit({
+            category: 'turn',
+            action: finalStatus === 'aborted' ? 'meeting.aborted' : 'meeting.complete',
+            severity: finalStatus === 'failed' ? 'error' : finalStatus === 'aborted' ? 'warn' : 'info',
+            projectId: project.id,
+            threadId,
+            provider: meetingState.originalProvider,
+            actor: 'system',
+            summary: `雙 AI 會議結束（狀態：${finalStatus}，完成 ${transcript.length}/${steps.length} 次發言）`,
+            metadata: { meetingId, finalStatus, completedSteps: transcript.length, totalSteps: steps.length },
+          });
+        }
+      })();
+
+      const payload: StartMeetingResponse = {
+        meetingId,
+        threadId,
+        topic,
+        rounds,
+        totalSteps: steps.length,
+        noCode,
+        speakerA,
+        speakerB,
+      };
       sendJson(res, 202, payload);
       return;
     }
@@ -1387,8 +1891,10 @@ export function createLocalServer(deps: ServerDependencies): ILocalServer {
       const threadId = url.searchParams.get('threadId');
       const projectId = url.searchParams.get('projectId');
       const baseRef = url.searchParams.get('baseRef') ?? undefined;
-      const { targetPath } = resolveTargetContext({ threadId, projectId });
-      const files = await deps.gitEngine.getDiffSummary(targetPath, baseRef);
+      const { project, targetPath } = resolveTargetContext({ threadId, projectId });
+      const files = project.isGitRepo
+        ? await deps.gitEngine.getDiffSummary(targetPath, baseRef)
+        : [];
       const payload: GetDiffSummaryResponse = {
         files,
         baseRef: baseRef ?? 'HEAD',

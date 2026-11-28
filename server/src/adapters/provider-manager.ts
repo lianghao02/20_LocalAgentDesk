@@ -1,6 +1,7 @@
 import type {
   AgentStreamEvent,
   DynamicModelInfo,
+  ManageableProviderId,
   ProviderHealthStatus,
   ProviderId,
 } from '@local-agent-desk/shared';
@@ -17,6 +18,7 @@ import type {
 import { AgyAdapter } from './agy-adapter.js';
 import { CodexAdapter } from './codex-adapter.js';
 import { GeminiAdapter } from './gemini-adapter.js';
+import { createReadOnlyMeetingApprovalGate } from './meeting-orchestrator.js';
 import { MockAdapter } from './mock-adapter.js';
 
 export interface ProviderManagerOptions {
@@ -256,6 +258,10 @@ export class ProviderManager implements IProviderManager {
       controller,
     });
 
+    const effectiveApprovalGate = params.readOnlyMeeting
+      ? createReadOnlyMeetingApprovalGate(this.approvalGate)
+      : this.approvalGate;
+
     const context: ProviderTurnContext = {
       thread: params.thread,
       turn: params.turn,
@@ -266,7 +272,10 @@ export class ProviderManager implements IProviderManager {
       modelId: params.modelId,
       approvalMode: params.thread.approvalMode,
       handoffContext: params.handoffContext ?? null,
-      approvalGate: this.approvalGate,
+      memoryContext: params.memoryContext ?? null,
+      readOnlyMeeting: params.readOnlyMeeting === true,
+      readOnlyAllowedRoots: params.readOnlyAllowedRoots ?? [params.projectRoot],
+      approvalGate: effectiveApprovalGate,
       securityGuard: this.securityGuard,
       signal: controller.signal,
     };
@@ -301,6 +310,13 @@ export class ProviderManager implements IProviderManager {
     const killedPids = results.flatMap((r) => r.killedPids);
     const aborted = results.some((r) => r.aborted);
     return { aborted, killedPids };
+  }
+
+  setExecutableOverride(provider: ManageableProviderId, executablePath: string | null): void {
+    const adapter = this.getAdapter(provider);
+    const nextExecutable = executablePath?.trim() || this.config.cliExecutables[provider];
+    adapter.setExecutable?.(nextExecutable);
+    this.modelCache.delete(provider);
   }
 
   async disposeAll(): Promise<void> {

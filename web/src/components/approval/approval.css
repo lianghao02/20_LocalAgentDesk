@@ -1,0 +1,228 @@
+/*
+ * LocalAgentDesk 第 3 輪互動確認卡片與其他對話提示條樣式
+ */
+
+/* --- 頂部「其他對話待確認」輕柔提示條 --- */
+
+.lad-ap-other-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 16px;
+  background: var(--status-warn-bg);
+  border-bottom: 1px solid var(--status-warn-border);
+  color: var(--status-warn);
+  font-size: 13px;
+}
+
+.lad-ap-other-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+
+/* --- 對話流內嵌確認卡片（搭配 layout.css .lad-inline-approval-card / .lad-shield-card） --- */
+
+.lad-ap-inline-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lad-ap-inline-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.lad-ap-inline-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--status-warn);
+}
+
+.lad-ap-inline-kicker-danger {
+  color: var(--status-danger);
+}
+
+.lad-ap-inline-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.lad-ap-inline-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.lad-ap-reassure {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.lad-ap-inline-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* --- 可折疊技術細節區（預設收合） --- */
+
+.lad-ap-details {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.lad-ap-details > summary {
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.lad-ap-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.lad-ap-details > summary::after {
+  content: '展開';
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.lad-ap-details[open] > summary::after {
+  content: '收合';
+}
+
+.lad-ap-details-body {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lad-ap-meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.lad-ap-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lad-ap-block-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.lad-ap-command {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-code);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.lad-ap-path-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 110px;
+  overflow-y: auto;
+}
+
+.lad-ap-path-item {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.lad-ap-diff-pre {
+  margin: 0;
+  padding: 6px 0;
+  max-height: 200px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.lad-ap-diff-line {
+  padding: 0 10px;
+  white-space: pre;
+}
+
+.lad-ap-diff-add {
+  background: var(--diff-add-bg);
+  color: var(--diff-add-text);
+}
+
+.lad-ap-diff-del {
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+}
+
+.lad-ap-diff-hunk {
+  background: var(--diff-hunk-bg);
+  color: var(--accent-primary);
+}
+
+.lad-ap-reasons {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}

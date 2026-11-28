@@ -43,6 +43,7 @@ export function assertSafeCliArgs(args: readonly string[]): void {
 export async function resolveCliExecutable(
   command: string,
   signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string | null> {
   const trimmed = command.trim();
   if (!trimmed) {
@@ -66,6 +67,7 @@ export async function resolveCliExecutable(
       windowsHide: true,
       timeout: 5_000,
       signal,
+      ...(env ? { env } : {}),
     });
     const candidates = stdout
       .split(/\r?\n/)
@@ -251,19 +253,19 @@ export function classifyApprovalAction(params: {
   }
 
   const label = `${params.kind ?? ''} ${params.toolName ?? ''}`.toLowerCase();
-  if (/(delete|remove|unlink|rm\b)/.test(label)) {
+  if (/(delete|remove|unlink|\brm\b)/.test(label)) {
     return 'file_delete';
   }
   if (/(write|edit|patch|create|modify|save|replace|apply)/.test(label)) {
     return 'file_write';
   }
-  if (/(git)/.test(label)) {
+  if (/\bgit\b/.test(label)) {
     return 'git_write';
   }
-  if (/(exec|shell|bash|terminal|command|run|powershell|cmd)/.test(label)) {
+  if (/\b(exec|shell|bash|terminal|command|run|powershell|cmd)\b/.test(label)) {
     return 'shell_exec';
   }
-  if (/(fetch|http|web|network|url)/.test(label)) {
+  if (/\b(fetch|http|web|network|url)\b/.test(label)) {
     return 'network_access';
   }
   return 'tool_exec';
@@ -282,7 +284,9 @@ export function isLikelyAuthError(message: string): boolean {
     lower.includes('unauthorized') ||
     lower.includes('401') ||
     lower.includes('api key') ||
-    lower.includes('auth') && lower.includes('login')
+    lower.includes('no longer supported for gemini code assist') ||
+    lower.includes('failed to sign in') ||
+    (lower.includes('auth') && lower.includes('login'))
   );
 }
 
@@ -314,14 +318,19 @@ export function createStreamEventEmitter(
 }
 
 /**
- * 將使用者提示、跨引擎交接脈絡與文字／檔案附件整理為最終送給底層引擎的提示文本。
+ * 將使用者提示、本機對話記憶、跨引擎交接脈絡與文字／檔案附件整理為最終送給底層引擎的提示文本。
  */
 export function composePromptWithContext(
   prompt: string,
   handoffContext?: HandoffPayload | null,
   attachments: readonly Attachment[] = [],
+  memoryContext?: string | null,
 ): string {
   const sections: string[] = [];
+
+  if (memoryContext && memoryContext.trim().length > 0) {
+    sections.push(`[本機對話記憶與工作區脈絡]\n${memoryContext.trim()}`);
+  }
 
   if (handoffContext?.markdown) {
     sections.push(
@@ -342,6 +351,10 @@ export function composePromptWithContext(
     sections.push(`[使用者附件]\n${attachmentLines.join('\n')}`);
   }
 
-  sections.push(prompt);
+  if (sections.length === 0) {
+    return prompt;
+  }
+
+  sections.push(`[使用者本次新指令]\n${prompt}`);
   return sections.join('\n\n---\n\n');
 }

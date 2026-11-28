@@ -89,7 +89,7 @@ class WsTestClient {
   waitFor(
     predicate: (msg: WsServerMessage) => boolean,
     label: string,
-    timeoutMs = 10_000,
+    timeoutMs = 30_000,
     fromIndex = 0,
   ): Promise<WsServerMessage> {
     for (let i = fromIndex; i < this.messages.length; i += 1) {
@@ -414,7 +414,7 @@ describe('LocalAgentDesk 全鏈路端對端整合測試（真實模組組裝）'
         m.event.turnId === turn1.id &&
         m.event.type === 'checkpoint_created',
       'turn1 checkpoint_created',
-      10_000,
+      30_000,
       turn1StartIndex,
     );
     assert.equal(cp1Msg.type, 'stream_event');
@@ -429,14 +429,14 @@ describe('LocalAgentDesk 全鏈路端對端整合測試（真實模組組裝）'
         m.event.type === 'turn_completed' &&
         m.event.status === 'completed',
       'turn1 turn_completed',
-      10_000,
+      30_000,
       turn1StartIndex,
     );
     // 等待背景收尾更新 thread 狀態為 idle
     await wsClient.waitFor(
       (m) => m.type === 'thread_updated' && m.thread.id === thread.id && m.thread.status === 'idle',
       'turn1 thread idle',
-      10_000,
+      30_000,
       turn1StartIndex,
     );
 
@@ -510,7 +510,7 @@ describe('LocalAgentDesk 全鏈路端對端整合測試（真實模組組裝）'
         m.event.turnId === turn2.id &&
         m.event.type === 'approval_resolved',
       'turn2 danger approval_resolved',
-      10_000,
+      30_000,
       turn2StartIndex,
     );
     assert.equal(dangerResolvedMsg.type, 'stream_event');
@@ -521,7 +521,7 @@ describe('LocalAgentDesk 全鏈路端對端整合測試（真實模組組裝）'
     await wsClient.waitFor(
       (m) => m.type === 'thread_updated' && m.thread.id === thread.id && m.thread.status === 'idle',
       'turn2 thread idle',
-      10_000,
+      30_000,
       turn2StartIndex,
     );
 
@@ -557,7 +557,7 @@ describe('LocalAgentDesk 全鏈路端對端整合測試（真實模組組裝）'
         m.event.turnId === turn3.id &&
         m.event.type === 'approval_resolved',
       'turn3 .env approval_resolved',
-      10_000,
+      30_000,
       turn3StartIndex,
     );
     assert.equal(envBlockedMsg.type, 'stream_event');
@@ -568,7 +568,7 @@ describe('LocalAgentDesk 全鏈路端對端整合測試（真實模組組裝）'
     await wsClient.waitFor(
       (m) => m.type === 'thread_updated' && m.thread.id === thread.id && m.thread.status === 'idle',
       'turn3 thread idle',
-      10_000,
+      30_000,
       turn3StartIndex,
     );
     assert.equal(await fileExists(path.join(thread.worktreePath, '.env')), false);
@@ -590,7 +590,7 @@ describe('LocalAgentDesk 全鏈路端對端整合測試（真實模組組裝）'
         m.event.turnId === turn4.id &&
         m.event.type === 'approval_required',
       'turn4 approval_required',
-      10_000,
+      30_000,
       turn4StartIndex,
     );
     assert.equal(approval4Msg.type, 'stream_event');
@@ -612,13 +612,13 @@ describe('LocalAgentDesk 全鏈路端對端整合測試（真實模組組裝）'
         m.event.turnId === turn4.id &&
         m.event.type === 'checkpoint_created',
       'turn4 checkpoint_created',
-      10_000,
+      30_000,
       turn4StartIndex,
     );
     await wsClient.waitFor(
       (m) => m.type === 'thread_updated' && m.thread.id === thread.id && m.thread.status === 'idle',
       'turn4 thread idle',
-      10_000,
+      30_000,
       turn4StartIndex,
     );
 

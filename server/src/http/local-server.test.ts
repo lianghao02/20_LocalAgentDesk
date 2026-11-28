@@ -202,11 +202,20 @@ function createStubDeps(tempDir: string): {
         timestamp: new Date().toISOString(),
         seq: 2,
         type: 'text_delta',
-        delta: `回覆：${params.prompt}`,
+        delta: params.prompt.includes('__EMPTY_MEETING_TEST__')
+          ? ''
+          : params.prompt.includes('__CODE_MEETING_TEST__')
+            ? '重點討論：\n```ts\nconst leak = 1;\n```\n結束。'
+            : `回覆：${params.prompt}`,
       });
+      const replyText = params.prompt.includes('__EMPTY_MEETING_TEST__')
+        ? ''
+        : params.prompt.includes('__CODE_MEETING_TEST__')
+          ? '重點討論：\n```ts\nconst leak = 1;\n```\n結束。'
+          : `回覆：${params.prompt}`;
       return {
         status: 'completed',
-        assistantText: `回覆：${params.prompt}`,
+        assistantText: replyText,
         usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
         durationMs: 25,
       };
@@ -958,6 +967,103 @@ test('createLocalServer: 安全加固（symlink 敏感專案阻擋、restore-fil
     // 確認伺服器不受畸形 URL 影響仍可回應正常請求
     const healthAfter = await fetch(`${addr.baseUrl}/api/info`, { headers: authHeaders });
     assert.equal(healthAfter.status, 200);
+
+    // 4. 雙 AI 會議室 REST API：2 輪共 4 次輪流發言、不建立多餘 Checkpoint、會後恢復原助手與待機狀態
+    const meetingRes = await fetch(`${addr.baseUrl}/api/threads/${t1.id}/meeting`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        topic: '釐清權限分層與離線快取策略',
+        rounds: 2,
+        noCode: true,
+        speakerA: { provider: 'agy' },
+        speakerB: { provider: 'codex' },
+      }),
+    });
+    assert.equal(meetingRes.status, 202);
+    const meetingBody = (await meetingRes.json()) as {
+      meetingId: string;
+      rounds: number;
+      totalSteps: number;
+      noCode: boolean;
+    };
+    assert.equal(meetingBody.rounds, 2);
+    assert.equal(meetingBody.totalSteps, 4);
+    assert.equal(meetingBody.noCode, true);
+
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const t1DetailRes = await fetch(`${addr.baseUrl}/api/threads/${t1.id}`, {
+      headers: authHeaders,
+    });
+    assert.equal(t1DetailRes.status, 200);
+    const t1Detail = (await t1DetailRes.json()) as {
+      thread: { provider: string; status: string };
+      turns: Array<{ provider: string; status: string; prompt: string; assistantText: string }>;
+      checkpoints: CheckpointInfo[];
+    };
+    assert.equal(t1Detail.thread.provider, 'mock');
+    assert.equal(t1Detail.thread.status, 'idle');
+    assert.equal(t1Detail.turns.length, 4);
+    assert.deepEqual(
+      t1Detail.turns.map((t) => t.provider),
+      ['agy', 'codex', 'agy', 'codex'],
+    );
+    assert.ok(t1Detail.turns.every((t) => t.status === 'completed'));
+    assert.match(t1Detail.turns[0]!.prompt, /^\[\[MEETING_TURN:.*step=1\/4.*nocode=1\]\]/);
+    assert.match(t1Detail.turns[3]!.prompt, /^\[\[MEETING_TURN:.*step=4\/4.*nocode=1\]\]/);
+    // t1 原先手動塞過 1 筆 cp-from-t1，會議過程強制唯讀不應多建任何 checkpoint
+    assert.equal(t1Detail.checkpoints.length, 1);
+
+    // 5. 空白發言不得推進：若第 1 席回傳空白正文，會議必須立即停在第 1 席並標記 failed
+    const emptyMeetingRes = await fetch(`${addr.baseUrl}/api/threads/${t2.id}/meeting`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        topic: '__EMPTY_MEETING_TEST__',
+        rounds: 2,
+        noCode: true,
+        speakerA: { provider: 'agy' },
+        speakerB: { provider: 'codex' },
+      }),
+    });
+    assert.equal(emptyMeetingRes.status, 202);
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    const t2DetailRes = await fetch(`${addr.baseUrl}/api/threads/${t2.id}`, {
+      headers: authHeaders,
+    });
+    const t2Detail = (await t2DetailRes.json()) as {
+      thread: { status: string };
+      turns: Array<{ status: string; errorMessage?: string }>;
+    };
+    assert.equal(t2Detail.turns.length, 1);
+    assert.equal(t2Detail.turns[0]?.status, 'failed');
+    assert.match(t2Detail.turns[0]?.errorMessage ?? '', /未產出有效討論正文/);
+    assert.equal(t2Detail.thread.status, 'error');
+
+    // 6. 禁出程式碼後端強制過濾：即使模型輸出 ``` 程式碼區塊，持久化正文仍會自動省略
+    const codeMeetingRes = await fetch(`${addr.baseUrl}/api/threads/${t2.id}/meeting`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        topic: '__CODE_MEETING_TEST__',
+        rounds: 1,
+        noCode: true,
+        speakerA: { provider: 'agy' },
+        speakerB: { provider: 'codex' },
+      }),
+    });
+    assert.equal(codeMeetingRes.status, 202);
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    const t2AfterCodeRes = await fetch(`${addr.baseUrl}/api/threads/${t2.id}`, {
+      headers: authHeaders,
+    });
+    const t2AfterCode = (await t2AfterCodeRes.json()) as {
+      turns: Array<{ status: string; assistantText: string }>;
+    };
+    assert.equal(t2AfterCode.turns.length, 3);
+    assert.doesNotMatch(t2AfterCode.turns[1]!.assistantText, /```/);
+    assert.match(t2AfterCode.turns[1]!.assistantText, /自動省略一段程式碼區塊/);
   } finally {
     await server.stop();
     store.close();

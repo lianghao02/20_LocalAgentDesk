@@ -2,8 +2,12 @@
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
     "noEmit": true,
-    "rootDir": "src"
+    "rootDir": "src",
+    "types": ["vite/client"]
   },
   "references": [
     { "path": "../shared" }

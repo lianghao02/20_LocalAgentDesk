@@ -18,7 +18,8 @@ export class GeminiAdapter extends BaseAcpAdapter {
       config: options.config,
       executableName: options.executableOverride ?? options.config.cliExecutables.gemini,
       launchArgs: options.argsOverride ?? ['--acp'],
-      loginHint: '請於本機終端機執行 `gemini` 完成 Google 帳號登入或設定本機認證後，再重新檢查。',
+      loginHint:
+        '請於本機終端機執行 `gemini` 完成認證；若「Sign in with Google」顯示不支援個人版，請改選「Use Gemini API Key」，或直接使用已內建全部 Gemini 模型的 Antigravity 助手。',
       probeTimeoutMs: options.probeTimeoutMs,
     });
   }

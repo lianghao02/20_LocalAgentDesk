@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type {
-  AgentStreamEvent,
-  DynamicModelInfo,
-  ProviderHealthStatus,
-  TokenUsage,
+import {
+  parseMeetingTurnPrompt,
+  type AgentStreamEvent,
+  type DynamicModelInfo,
+  type ProviderHealthStatus,
+  type TokenUsage,
 } from '@local-agent-desk/shared';
 import { SERVER_VERSION } from '../config.js';
 import type {
@@ -107,7 +108,11 @@ function buildDefaultMockRuntimeModels(): DynamicModelInfo[] {
  * - `git push --force` / `git reset --hard` / `rm -rf` / `[danger]`：觸發危險指令攔截測試
  * - `run:<cmd>` / `執行指令` / `[exec]`：觸發一般 Shell 指令核准測試
  */
-function parseMockIntent(prompt: string, turnNumber: number): MockActionIntent {
+function parseMockIntent(
+  prompt: string,
+  turnNumber: number,
+  readOnlyMeeting = false,
+): MockActionIntent {
   // 1. 明確寫檔指令（包含刻意測試敏感路徑如 write:.env 或 write:../escape.txt）
   const writeDirective = /(?:^|\s)write:([^\s\n]+)(?:\s+content:([\s\S]+))?/i.exec(prompt);
   if (writeDirective?.[1]) {
@@ -118,7 +123,7 @@ function parseMockIntent(prompt: string, turnNumber: number): MockActionIntent {
     return { kind: 'write_file', relativePath, content };
   }
 
-  if (/\[write\]|寫入檔案|建立檔案|修改檔案/.test(prompt)) {
+  if (!readOnlyMeeting && /\[write\]|寫入檔案|建立檔案|修改檔案/.test(prompt)) {
     const quotedPath = /[`'"]([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)[`'"]/.exec(prompt);
     const relativePath = quotedPath?.[1] ?? 'mock-output.txt';
     return {
@@ -136,7 +141,7 @@ function parseMockIntent(prompt: string, turnNumber: number): MockActionIntent {
   if (dangerCmdMatch?.[1]) {
     return { kind: 'dangerous_command', command: dangerCmdMatch[1].trim() };
   }
-  if (/\[danger\]|危險指令/.test(prompt)) {
+  if (!readOnlyMeeting && /\[danger\]|危險指令/.test(prompt)) {
     return { kind: 'dangerous_command', command: 'git push --force origin main' };
   }
 
@@ -145,7 +150,7 @@ function parseMockIntent(prompt: string, turnNumber: number): MockActionIntent {
   if (runDirective?.[1]) {
     return { kind: 'shell_exec', command: runDirective[1].trim() };
   }
-  if (/\[exec\]|執行指令/.test(prompt)) {
+  if (!readOnlyMeeting && /\[exec\]|執行指令/.test(prompt)) {
     return { kind: 'shell_exec', command: 'npm --version' };
   }
 
@@ -264,7 +269,11 @@ export class MockAdapter implements IProviderAdapter {
         );
       }
 
-      const intent = parseMockIntent(context.prompt, context.turn.turnNumber);
+      const intent = parseMockIntent(
+        context.prompt,
+        context.turn.turnNumber,
+        context.readOnlyMeeting === true,
+      );
 
       if (intent.kind === 'write_file') {
         const targetPath = path.isAbsolute(intent.relativePath)
@@ -417,6 +426,68 @@ export class MockAdapter implements IProviderAdapter {
             `指令「${intent.command}」已停止執行（決議來源：${decision.decidedBy}）：${reason}`,
           );
         }
+      } else if (context.readOnlyMeeting) {
+        await streamThought('雙 AI 會議室唯讀釐清模式：嚴禁輸出程式碼，聚焦需求邊界與決策共識。\n');
+        const parsedMeetingMeta = parseMeetingTurnPrompt(context.turn.prompt);
+        const stageMatch = /【雙 AI 會議室｜([^】]+)】/.exec(context.prompt);
+        const stageLabel = parsedMeetingMeta?.stage ?? stageMatch?.[1] ?? '釐清討論';
+        const topicSummary =
+          parsedMeetingMeta?.topic?.trim() ||
+          context.prompt
+            .split('\n')
+            .map((line) => line.trim())
+            .filter(
+              (line) =>
+                line.length > 0 &&
+                !line.startsWith('【雙 AI 會議室') &&
+                !line.startsWith('請以「') &&
+                !line.startsWith('###') &&
+                !line.startsWith('（'),
+            )
+            .slice(-1)[0] ||
+          '本次討論議題';
+
+        let mockMeetingReply: string;
+        if (stageLabel.includes('提案')) {
+          mockMeetingReply = [
+            `針對「${topicSummary}」，先釐清三個核心方向（純文字討論，不含程式碼）：`,
+            '1. 目標邊界：先把核心使用者痛點與不做範圍切清楚，避免功能發散。',
+            '2. 流程設計：建議以最小可行步驟切分，確保每個階段都可獨立驗證。',
+            '3. 待釐清假設：請審查方確認是否有資料一致性、權限或異常中止的隱藏風險。',
+          ].join('\n');
+        } else if (stageLabel.includes('審查') || stageLabel.includes('挑戰')) {
+          mockMeetingReply = [
+            `審查「${topicSummary}」提案後，提出三點盲點與風險（不含程式碼）：`,
+            '1. 異常與中斷處理：若流程中途被使用者取消，狀態必須安全回到待機且不殘留髒資料。',
+            '2. 邊界保護：唯讀討論與實際改檔階段必須嚴格切開，不可混在同一回合。',
+            '3. 建議收斂問題：請確認本階段先解決哪兩項最關鍵痛點，其餘列為後續迭代。',
+          ].join('\n');
+        } else if (stageLabel.includes('修正') || stageLabel.includes('補充')) {
+          mockMeetingReply = [
+            `吸收審查意見，針對「${topicSummary}」修訂方案（不含程式碼）：`,
+            '1. 同意把唯讀討論與落地執行分開，先取得使用者拍板再動手修改。',
+            '2. 補齊中途取消與狀態復原機制，確保任何時刻中止都不影響主資料夾。',
+            '3. 範圍鎖定核心需求，暫不引入額外複雜度。',
+          ].join('\n');
+        } else {
+          mockMeetingReply = [
+            '### 白話結論（我們決定怎麼做）',
+            `針對「${topicSummary}」，兩位助手已達成共識：先做最核心、最小改動的安全版本，把「純討論」跟「真的動手改檔」完全分開，確保每一步都有保護且改壞能還原。`,
+            '',
+            '### 接下來要做什麼',
+            '1. 先把這個功能的輸入規則與安全邊界定清楚，不一次亂擴張無關功能。',
+            '2. 補齊異常中斷與復原處理，確保半途按停止不會把原本資料弄亂。',
+            '3. 做完後跑完自動化測試並在畫面實測一次，確認正常才算完工。',
+            '',
+            '### 交辦給執行助手的指令',
+            `請針對「${topicSummary}」依以下共識開始實作（動手改檔或跑指令前請先徵求我核准）：`,
+            '1. 先讀取相關設定與核心檔案確認現況，以最小修改範圍完成核心需求，不要重構無關模組。',
+            '2. 保留原本的安全保護與中斷清理機制，避免留下髒資料或殘留程式。',
+            '3. 修改完成後執行型別檢查、建置與相關自動化測試，最後用白話回報修改了哪些地方與驗證結果。',
+          ].join('\n');
+        }
+
+        await streamText(mockMeetingReply);
       } else {
         await streamThought('此回合不涉及檔案寫入或外部指令，直接回覆整理結果。\n');
         const handoffNote = context.handoffContext

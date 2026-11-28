@@ -35,6 +35,7 @@ export {
   BaseAcpAdapter,
   buildAcpPermissionResponse,
   extractModelsFromAcpSession,
+  isPureAcpReadRequest,
   type BaseAcpAdapterOptions,
   type ParsedAcpSessionModels,
 } from './acp-adapter.js';
@@ -47,3 +48,19 @@ export {
   HandoffService,
   type HandoffServiceOptions,
 } from './handoff-service.js';
+export {
+  buildLocalConversationMemory,
+  DEFAULT_LOCAL_MEMORY_LIMITS,
+  type BuildLocalMemoryParams,
+} from './memory-context.js';
+export {
+  buildMeetingProjectBrief,
+  buildMeetingSpeakerContext,
+  buildMeetingSteps,
+  createReadOnlyMeetingApprovalGate,
+  getMeetingSpeakerName,
+  resolveMeetingTargetProject,
+  sanitizeMeetingNoCodeOutput,
+  type MeetingStepPlan,
+  type MeetingTranscriptEntry,
+} from './meeting-orchestrator.js';

@@ -222,13 +222,26 @@ function extractAcpTextChunk(update: Record<string, unknown>): string {
   return '';
 }
 
+function normalizeAcpRawPath(raw: string): string {
+  let cleaned = raw.trim();
+  if (cleaned.startsWith('file:///')) {
+    cleaned = decodeURIComponent(cleaned.slice('file:///'.length));
+  }
+  // Windows 下部分 ACP 工具會回傳 "/D:/Development/..." 形式，需去掉磁碟代號前的多餘斜線
+  if (/^\/[A-Za-z]:[\\/]/.test(cleaned)) {
+    cleaned = cleaned.slice(1);
+  }
+  return cleaned;
+}
+
 function extractAcpTargetPaths(toolCall: Record<string, unknown>, cwd: string): string[] {
   const paths: string[] = [];
   const pushPath = (raw: unknown) => {
     if (typeof raw !== 'string' || raw.trim().length === 0) {
       return;
     }
-    const resolved = path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
+    const normalized = normalizeAcpRawPath(raw);
+    const resolved = path.isAbsolute(normalized) ? path.resolve(normalized) : path.resolve(cwd, normalized);
     if (!paths.includes(resolved)) {
       paths.push(resolved);
     }
@@ -245,11 +258,16 @@ function extractAcpTargetPaths(toolCall: Record<string, unknown>, cwd: string): 
     }
   }
 
-  const rawInput = asRecord(toolCall.rawInput);
+  const rawInput = asRecord(toolCall.rawInput) ?? asRecord(toolCall.args);
   if (rawInput) {
     pushPath(rawInput.path);
+    pushPath(rawInput.Path);
     pushPath(rawInput.filePath);
     pushPath(rawInput.targetPath);
+    pushPath(rawInput.AbsolutePath);
+    pushPath(rawInput.DirectoryPath);
+    pushPath(rawInput.SearchDirectory);
+    pushPath(rawInput.SearchPath);
     if (Array.isArray(rawInput.paths)) {
       for (const p of rawInput.paths) {
         pushPath(p);
@@ -258,6 +276,48 @@ function extractAcpTargetPaths(toolCall: Record<string, unknown>, cwd: string): 
   }
 
   return paths;
+}
+
+const PURE_READ_TOOL_NAMES = new Set([
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'list_dir',
+  'find_by_name',
+  'grep_search',
+  'search',
+]);
+
+/**
+ * 判斷 ACP `session/request_permission` 是否為「純唯讀查閱」工具呼叫（無指令、無寫入／刪除／執行關鍵字）。
+ * 僅用於唯讀會議模式放行白名單內的非敏感檔案讀取，絕不放行 Shell 或任何寫入動作。
+ */
+export function isPureAcpReadRequest(
+  toolCall: Record<string, unknown>,
+  command?: string,
+): boolean {
+  if (command && command.trim().length > 0) {
+    return false;
+  }
+  const kind = (asString(toolCall.kind) ?? '').toLowerCase();
+  const toolName = (asString(toolCall.name) ?? '').toLowerCase();
+  const title = (asString(toolCall.title) ?? '').toLowerCase();
+  const mutatingPattern = /\b(write|edit|patch|delete|remove|unlink|create|modify|save|replace|apply|move|rename|exec|shell|terminal|run|bash|powershell|cmd)\b/;
+
+  if (mutatingPattern.test(kind) || mutatingPattern.test(toolName)) {
+    return false;
+  }
+  if (kind === 'read' || kind === 'search') {
+    return true;
+  }
+  if (PURE_READ_TOOL_NAMES.has(toolName)) {
+    return true;
+  }
+  if (/^(file|read|list|search|grep)\b/.test(title) && !mutatingPattern.test(title)) {
+    return true;
+  }
+  return false;
 }
 
 function extractAcpCommand(toolCall: Record<string, unknown>): string | undefined {
@@ -351,7 +411,7 @@ export abstract class BaseAcpAdapter implements IProviderAdapter {
   readonly transport = 'acp' as const;
 
   protected readonly config: ServerConfig;
-  protected readonly executableName: string;
+  protected executableName: string;
   protected readonly launchArgs: readonly string[];
   protected readonly loginHint: string;
   protected readonly probeTimeoutMs: number;
@@ -367,6 +427,10 @@ export abstract class BaseAcpAdapter implements IProviderAdapter {
     this.probeTimeoutMs = options.probeTimeoutMs ?? 12_000;
     // 嚴禁任何 bypassPermissions / full-access / --yolo 參數
     assertSafeCliArgs(this.launchArgs);
+  }
+
+  setExecutable(executableName: string): void {
+    this.executableName = executableName.trim() || this.config.cliExecutables[this.providerId];
   }
 
   async checkHealth(signal?: AbortSignal): Promise<ProviderHealthStatus> {
@@ -699,6 +763,7 @@ export abstract class BaseAcpAdapter implements IProviderAdapter {
         context.prompt,
         context.handoffContext,
         context.attachments,
+        context.memoryContext,
       );
 
       const promptResult = asRecord(
@@ -860,8 +925,36 @@ export abstract class BaseAcpAdapter implements IProviderAdapter {
     const toolCall = asRecord(params.toolCall) ?? params;
     const command = extractAcpCommand(toolCall);
     const targetPaths = extractAcpTargetPaths(toolCall, context.cwd);
+
+    // 雙 AI 唯讀會議模式：若為白名單專案內的純唯讀檔案查閱（且通過敏感路徑檢查），自動放行 allow_once，
+    // 避免 agy acp 讀取專案文件時被唯讀寫入防線誤殺而中止回合。
+    if (
+      context.readOnlyMeeting === true &&
+      isPureAcpReadRequest(toolCall, command) &&
+      targetPaths.length > 0
+    ) {
+      const allowedRoots =
+        context.readOnlyAllowedRoots && context.readOnlyAllowedRoots.length > 0
+          ? context.readOnlyAllowedRoots
+          : [context.projectRoot];
+      const allPathsSafeToRead = targetPaths.every((targetPath) =>
+        allowedRoots.some((root) => {
+          const check = context.securityGuard.checkPathAccess(
+            targetPath,
+            root,
+            'read',
+            root === context.projectRoot ? context.thread.worktreePath : null,
+          );
+          return check.allowed && !check.hardBlocked;
+        }),
+      );
+      if (allPathsSafeToRead) {
+        return buildAcpPermissionResponse(true, params.options);
+      }
+    }
+
     const actionType = classifyApprovalAction({
-      toolName: asString(toolCall.title) ?? asString(toolCall.name),
+      toolName: asString(toolCall.name) ?? asString(toolCall.title),
       kind: asString(toolCall.kind),
       command,
     });

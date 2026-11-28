@@ -14,7 +14,10 @@ import type {
   FileDiffSummary,
   HandoffPayload,
   InlineDiffResult,
+  ManageableProviderId,
+  ManagedPathRecord,
   ProjectWhitelistEntry,
+  ProviderCliSetupInfo,
   ProviderHealthStatus,
   ProviderId,
   ProviderTransport,
@@ -211,6 +214,12 @@ export interface ProviderTurnContext {
   approvalMode: ApprovalMode;
   /** 跨引擎切換時附帶的交接上下文 */
   handoffContext?: HandoffPayload | null;
+  /** 本機三層對話記憶上下文（近期原文＋早期摘要＋工作區現況） */
+  memoryContext?: string | null;
+  /** 雙 AI 會議室強制唯讀討論旗標（為 true 時禁止一切寫檔／刪檔／Shell 執行） */
+  readOnlyMeeting?: boolean;
+  /** 唯讀會議模式允許安全讀取檔案的白名單根目錄清單（僅限白名單內非敏感檔） */
+  readOnlyAllowedRoots?: readonly string[];
   approvalGate: IApprovalGate;
   securityGuard: ISecurityGuard;
   signal: AbortSignal;
@@ -235,6 +244,8 @@ export interface IProviderAdapter {
 
   /** 執行 Doctor 健康檢查與認證探測 */
   checkHealth(signal?: AbortSignal): Promise<ProviderHealthStatus>;
+  /** 執行期更新本機 CLI 可執行檔路徑（供一鍵綁定／安裝後立即生效，免重啟） */
+  setExecutable?(executableName: string): void;
   /** 動態探詢該引擎目前可用模型清單（嚴禁寫死靜態清單） */
   listModels(options?: { refresh?: boolean; signal?: AbortSignal }): Promise<DynamicModelInfo[]>;
   /** 執行單回合對話並以統一事件格式即時串流回報 */
@@ -257,6 +268,11 @@ export interface StartProviderTurnParams {
   attachments: readonly Attachment[];
   modelId: string | null;
   handoffContext?: HandoffPayload | null;
+  memoryContext?: string | null;
+  /** 雙 AI 會議室強制唯讀討論旗標 */
+  readOnlyMeeting?: boolean;
+  /** 唯讀會議模式允許安全讀取檔案的白名單根目錄清單 */
+  readOnlyAllowedRoots?: readonly string[];
 }
 
 /**
@@ -289,6 +305,8 @@ export interface IProviderManager {
     onEvent: (event: AgentStreamEvent) => void,
   ): Promise<ProviderTurnResult>;
   abortThread(threadId: string): Promise<{ aborted: boolean; killedPids: number[] }>;
+  /** 執行期覆寫或還原指定引擎的可執行檔路徑並清除其模型快取 */
+  setExecutableOverride?(provider: ManageableProviderId, executablePath: string | null): void;
   disposeAll(): Promise<void>;
 }
 
@@ -383,7 +401,50 @@ export interface IGitEngine {
 }
 
 // ============================================================================
-// 4. HTTP + WebSocket 伺服器組裝依賴（server/src/http/）
+// 4. 本機 CLI 掃描、官方安裝與使用者級 PATH 管理（server/src/cli-setup/）
+// ============================================================================
+
+export interface ICliConfigStore {
+  getCliBinding(provider: ManageableProviderId): string | null;
+  listCliBindings(): Record<ManageableProviderId, string | null>;
+  setCliBinding(provider: ManageableProviderId, executablePath: string): void;
+  deleteCliBinding(provider: ManageableProviderId): boolean;
+  getManagedPathEntry(provider: ManageableProviderId): ManagedPathRecord | null;
+  listManagedPathEntries(): ManagedPathRecord[];
+  saveManagedPathEntry(record: ManagedPathRecord): void;
+  deleteManagedPathEntry(provider: ManageableProviderId): boolean;
+}
+
+export interface CliActionOutcome {
+  setup: ProviderCliSetupInfo;
+  message: string;
+  output?: string;
+  durationMs?: number;
+}
+
+export interface ICliSetupService {
+  readonly userPathSupported: boolean;
+  getAllSetupInfo(options?: { scan?: boolean }): Promise<ProviderCliSetupInfo[]>;
+  getProviderSetupInfo(
+    provider: ManageableProviderId,
+    options?: { scan?: boolean },
+  ): Promise<ProviderCliSetupInfo>;
+  bindExecutable(provider: ManageableProviderId, executablePath: string): Promise<CliActionOutcome>;
+  unbindExecutable(provider: ManageableProviderId): Promise<CliActionOutcome>;
+  addToUserPath(provider: ManageableProviderId, directory?: string): Promise<CliActionOutcome>;
+  removeFromUserPath(provider: ManageableProviderId): Promise<CliActionOutcome>;
+  installCli(
+    provider: ManageableProviderId,
+    options?: { addToPath?: boolean },
+  ): Promise<CliActionOutcome>;
+  uninstallCli(
+    provider: ManageableProviderId,
+    options?: { removeManagedPath?: boolean },
+  ): Promise<CliActionOutcome>;
+}
+
+// ============================================================================
+// 5. HTTP + WebSocket 伺服器組裝依賴（server/src/http/）
 // ============================================================================
 
 export interface ServerDependencies {
@@ -394,6 +455,7 @@ export interface ServerDependencies {
   approvalGate: IApprovalGate;
   handoffService: IHandoffService;
   gitEngine: IGitEngine;
+  cliSetupService?: ICliSetupService;
 }
 
 export interface StartedServerAddress {
